@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "include_active_paper_trades": true,
+  "alert_only": false,
+  "near_threshold_pct": 2.0,
+  "items": []
+}

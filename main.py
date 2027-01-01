@@ -1570,11 +1570,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("PAPER_TRADES_PATH", DEFAULT_LEDGER_PATH),
         help="Path to paper-trade ledger JSON file",
     )
+    parser.add_argument("--watchlist-monitor", action="store_true", help="Run lightweight 12:15/15:35 WIB watchlist monitor")
+    parser.add_argument("--session", choices=("auto", "midday", "preclose"), default="auto", help="Watchlist monitor session label")
+    parser.add_argument(
+        "--watchlist",
+        default=os.environ.get("WATCHLIST_PATH", "data/watchlist.json"),
+        help="Path to watchlist JSON file",
+    )
+    parser.add_argument("--tickers", default=None, help="Comma-separated ticker specs override for watchlist monitor")
+    parser.add_argument("--alert-only", action="store_true", help="Only send Telegram message when an alert triggers")
+    parser.add_argument("--no-paper-watchlist", action="store_true", help="Do not auto-include active paper trades in watchlist monitor")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.watchlist_monitor:
+        from watchlist_monitor import run_monitor
+
+        run_monitor(
+            session_kind=args.session,
+            watchlist_path=args.watchlist,
+            ledger_path=args.ledger,
+            ticker_specs=args.tickers,
+            alert_only=True if args.alert_only else None,
+            include_paper=False if args.no_paper_watchlist else None,
+            dry_run=args.dry_run,
+        )
+        return
+
     print("=== StockBrief starting ===", flush=True)
     now_wib = datetime.now(WIB)
     if (

@@ -10,6 +10,7 @@ Automated IDX (Bursa Efek Indonesia) morning stock screener, PNG chart vision an
   - Vision LLM prompts (guardrailed to prevent fabricating broker codes)
   - Telegram briefing blocks and photo captions
 - **Paper-Trade Win-Rate Tracker (`paper_tracker.py` + `data/paper_trades.json`)**: Automatically logs actionable vision calls (`BUY_WATCH`, `WAIT_PULLBACK`, `SPECULATIVE_WATCH`), counts `PASS` calls separately without opening trades, and evaluates open/pending trades each run against subsequent IDX daily OHLCV bars via `yfinance`.
+- **Intraday Watchlist Monitor (`watchlist_monitor.py` + `data/watchlist.json`)**: Lightweight, zero-LLM-cost midday (**12:15 WIB**) and pre-close (**15:35 WIB**) Telegram check for only the short list of tickers you hold (`HOLD`) or plan to enter (`WATCH`), plus optional auto-import of active paper trades. Uses a single TradingView POST (including IHSG + VWAP) with automatic `yfinance` fallback.
 
 ## Broker-Summary Feed Setup
 
@@ -59,6 +60,49 @@ Optional tracker env vars:
 - `PAPER_ENTRY_EXPIRY_DAYS` (default `3`)
 - `PAPER_FEE_ROUNDTRIP_PCT` (default `0.40`)
 
+## Intraday Watchlist Monitor (12:15 / 15:35 WIB)
+
+The lightweight monitor in `watchlist_monitor.py` skips full-market scanning, chart rendering, and LLM calls. Its dedicated workflow (`.github/workflows/watchlist_monitor.yml`) installs only `requests`, `yfinance`, and `pandas`, and runs on weekdays at:
+
+- **`15 5 * * 1-5`** (12:15 WIB — post-Session 1 / midday break)
+- **`35 8 * * 1-5`** (15:35 WIB — pre-close check before 15:50 pre-closing)
+
+Configure tickers in `data/watchlist.json`:
+
+```json
+{
+  "version": 1,
+  "include_active_paper_trades": true,
+  "alert_only": false,
+  "near_threshold_pct": 2.0,
+  "items": [
+    {
+      "code": "BBCA",
+      "role": "HOLD",
+      "avg_price": 6000,
+      "stop_loss": 5800,
+      "tp1": 6300,
+      "tp2": 6600,
+      "lots": 10,
+      "notes": "Core swing"
+    },
+    {
+      "code": "BBRI",
+      "role": "WATCH",
+      "entry_price": 3000,
+      "stop_loss": 2880,
+      "tp1": 3200,
+      "tp2": 3400,
+      "notes": "Wait pullback to S1"
+    }
+  ]
+}
+```
+
+- When `include_active_paper_trades` is `true`, active trades from `data/paper_trades.json` are automatically monitored (`OPEN` → `HOLD`, `PENDING_ENTRY` → `WATCH`); manual entries in `data/watchlist.json` take precedence.
+- Set `alert_only: true` (or GitHub variable `WATCHLIST_ALERT_ONLY=true`) to receive Telegram messages only when a `CRITICAL`, `ACTION`, or `WATCH` alert fires.
+- Optional override via GitHub variable `WATCHLIST_TICKERS` or `workflow_dispatch` input `tickers` (format: `CODE:ROLE:AVG_OR_ENTRY:SL:TP1:TP2`, comma-separated).
+
 ## Local & CLI Usage
 
 ```bash
@@ -70,10 +114,18 @@ python paper_tracker.py report --ledger data/paper_trades.json --format text
 python paper_tracker.py report --format markdown --group BULLISH
 python paper_tracker.py history --status OPEN --limit 20
 
+# Watchlist monitor CLI
+python watchlist_monitor.py add BBCA --role HOLD --avg 6000 --sl 5800 --tp1 6300 --tp2 6600 --lots 10 --notes "Core"
+python watchlist_monitor.py list
+python watchlist_monitor.py remove BBCA
+python watchlist_monitor.py run --session auto --dry-run
+python watchlist_monitor.py run --tickers BBCA:WATCH:6000:5800:6300 --dry-run
+
 # Main runner flags
 python main.py --dry-run --no-save-trades
 python main.py --evaluate-only --dry-run --no-save-trades
 python main.py --no-broker-feed --dry-run
+python main.py --watchlist-monitor --dry-run
 ```
 
 ## Running Tests

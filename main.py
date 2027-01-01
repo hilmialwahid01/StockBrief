@@ -1019,3 +1019,400 @@ def build_vision_prompt(item: dict, today_wib: str, has_search: bool) -> str:
         "\n\n"
         f"Metrics: {json.dumps(compact, separators=(',', ':'))}"
     )
+
+def normalize_vision_result(raw_obj: dict, item: dict) -> dict:
+    if not raw_obj:
+        return {}
+    verdict = str(raw_obj.get("verdict", "")).upper().strip()
+    if verdict not in VERDICT_LABELS:
+        verdict = "SPECULATIVE_WATCH" if item.get("bias") == "GORENGAN" else "WAIT_PULLBACK"
+
+    try:
+        conviction = max(1, min(10, int(raw_obj.get("conviction", 5))))
+    except (TypeError, ValueError):
+        conviction = 5
+
+    adjusted = False
+    entry = round_idx_tick(raw_obj.get("entry_price"))
+    sl = round_idx_tick(raw_obj.get("stop_loss"))
+    tp1 = round_idx_tick(raw_obj.get("tp1"))
+    tp2 = round_idx_tick(raw_obj.get("tp2"))
+    risk_pct = tp1_pct = tp2_pct = rr1 = rr2 = None
+
+    if verdict == "PASS":
+        entry = sl = tp1 = tp2 = 0
+    else:
+        close_p = float(item.get("chart_close") or item["close"])
+        sups = item.get("nearest_supports") or []
+        ress = item.get("nearest_resistances") or []
+        sup_20 = float(item.get("support_20d") or close_p * 0.93)
+        res_20 = float(item.get("resistance_20d") or close_p * 1.08)
+        res_90 = float(item.get("resistance_90d") or close_p * 1.15)
+        atr_pct = float(item.get("atr_pct") or 4.0)
+
+        if entry <= 0:
+            entry = round_idx_tick(close_p)
+            adjusted = True
+        e_tick = idx_tick(entry)
+
+        if sl <= 0 or sl >= entry:
+            chosen_sl = None
+            for z in sups:
+                zp = float(z["price"])
+                cand = zp - idx_tick(zp)
+                if 0 < cand < entry and (entry - cand) / entry <= 0.15:
+                    chosen_sl = cand
+                    break
+            if chosen_sl is None:
+                if 0 < sup_20 < entry and (entry - sup_20) / entry <= 0.15:
+                    chosen_sl = sup_20 - idx_tick(sup_20)
+                else:
+                    chosen_sl = entry * (1.0 - min(max(atr_pct, 3.0), 10.0) / 100.0)
+            sl = max(1, min(round_idx_tick(chosen_sl), entry - e_tick))
+            adjusted = True
+
+        risk = max(entry - sl, e_tick)
+        if tp1 <= entry:
+            chosen_tp1 = None
+            for z in ress:
+                zp = float(z["price"])
+                cand = zp - idx_tick(zp)
+                if cand > entry and (cand - entry) / entry >= 0.03:
+                    chosen_tp1 = cand
+                    break
+            if chosen_tp1 is None:
+                chosen_tp1 = max(res_20 if res_20 > entry else 0, entry + 1.5 * risk)
+            tp1 = max(round_idx_tick(chosen_tp1), entry + e_tick)
+            adjusted = True
+
+        if tp2 <= tp1:
+            chosen_tp2 = None
+            for z in ress:
+                zp = float(z["price"])
+                cand = zp - idx_tick(zp)
+                if cand > tp1:
+                    chosen_tp2 = cand
+                    break
+            if chosen_tp2 is None:
+                if res_90 > tp1:
+                    chosen_tp2 = res_90
+                else:
+                    chosen_tp2 = tp1 + max(tp1 - entry, risk)
+            t1_tick = idx_tick(tp1)
+            tp2 = max(round_idx_tick(chosen_tp2), tp1 + t1_tick)
+            adjusted = True
+
+        risk_pct = round((sl - entry) / entry * 100.0, 1)
+        tp1_pct = round((tp1 - entry) / entry * 100.0, 1)
+        tp2_pct = round((tp2 - entry) / entry * 100.0, 1)
+        rr1 = round((tp1 - entry) / (entry - sl), 2)
+        rr2 = round((tp2 - entry) / (entry - sl), 2)
+
+    return {
+        "verdict": verdict,
+        "conviction": conviction,
+        "candle_pattern": clip(raw_obj.get("candle_pattern", ""), 55),
+        "png_read": clip(raw_obj.get("png_read", ""), 180),
+        "catalyst_risk": clip(raw_obj.get("catalyst_risk", ""), 140),
+        "entry_price": entry,
+        "stop_loss": sl,
+        "tp1": tp1,
+        "tp2": tp2,
+        "risk_pct": risk_pct,
+        "tp1_pct": tp1_pct,
+        "tp2_pct": tp2_pct,
+        "rr1": rr1,
+        "rr2": rr2,
+        "plan_adjusted": adjusted,
+    }
+
+
+def analyze_png_with_gemini(item: dict, chart_path: str, today_wib: str) -> dict:
+    from google import genai
+
+    with open(chart_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    prompt = build_vision_prompt(item, today_wib, has_search=True)
+    client = genai.Client(http_options={"timeout": 120000})
+    print(f"PNG Vision [Gemini {GEMINI_VISION_MODEL}] -> {item['ticker']}...", flush=True)
+    interaction = client.interactions.create(
+        model=GEMINI_VISION_MODEL,
+        input=[
+            {"type": "text", "text": prompt},
+            {"type": "image", "data": img_b64, "mime_type": "image/png"},
+        ],
+        tools=[{"type": "google_search"}],
+        generation_config={"thinking_level": "medium"},
+        cache_control={"mode": "off"},
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": VISION_SCHEMA,
+        },
+        store=False,
+    )
+    return normalize_vision_result(parse_json_obj(interaction.output_text or ""), item)
+
+
+def analyze_png_with_groq(item: dict, chart_path: str, today_wib: str) -> dict:
+    with open(chart_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    prompt = build_vision_prompt(item, today_wib, has_search=False)
+    for attempt in range(3):
+        try:
+            print(f"PNG Vision [Groq {GROQ_VISION_MODEL}] -> {item['ticker']} (try {attempt+1})...", flush=True)
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": GROQ_VISION_MODEL,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                                },
+                            ],
+                        }
+                    ],
+                    "temperature": 0.3,
+                    "reasoning_effort": "low",
+                    "reasoning_format": "hidden",
+                    "max_completion_tokens": 1600,
+                },
+                timeout=60,
+            )
+            if resp.status_code == 429 and attempt < 2:
+                wait_s = int(float(resp.headers.get("retry-after", "25"))) + 2
+                print(f"Groq vision 429 — sleeping {wait_s}s...", flush=True)
+                time.sleep(min(wait_s, 65))
+                continue
+            if not resp.ok:
+                print(f"Groq vision error on {item['ticker']}: HTTP {resp.status_code}: {resp.text[:260]}", flush=True)
+                return {}
+            raw = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+            return normalize_vision_result(parse_json_obj(raw), item)
+        except Exception as e:
+            print(f"Groq vision error on {item['ticker']}: {e}", flush=True)
+            if attempt < 2:
+                time.sleep(4)
+    return {}
+
+
+def analyze_chart_png(item: dict, chart_path: str, today_wib: str) -> dict:
+    try:
+        if USE_GEMINI:
+            return analyze_png_with_gemini(item, chart_path, today_wib)
+        if GROQ_API_KEY:
+            return analyze_png_with_groq(item, chart_path, today_wib)
+    except Exception as e:
+        print(f"Vision analysis failed for {item['ticker']}: {e}", flush=True)
+    return {}
+
+
+def generate_market_note(breadth: dict, market_news: list[str], today_wib: str) -> str:
+    prompt_text = (
+        f"You are a concise IDX market strategist ({today_wib}). "
+        "Using ONLY the data below, write 1-2 short plain sentences summarizing "
+        "overall IDX breadth and headline tone. Return ONLY the plain text.\n\n"
+        f"Breadth: {json.dumps(breadth, separators=(',', ':'))}\n"
+        f"Headlines: {json.dumps(market_news, separators=(',', ':'))}"
+    )
+    if USE_GEMINI:
+        try:
+            from google import genai
+            client = genai.Client(http_options={"timeout": 45000})
+            inter = client.interactions.create(
+                model="gemini-helium",
+                input=prompt_text,
+                generation_config={"thinking_level": "minimal"},
+                store=False,
+            )
+            return clip(inter.output_text or "", 260)
+        except Exception as e:
+            print(f"Gemini market note skipped: {e}", flush=True)
+
+    if GROQ_API_KEY:
+        for model_id in GROQ_TEXT_MODELS:
+            try:
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": prompt_text}],
+                        "temperature": 0.3,
+                        "reasoning_effort": "low",
+                        "include_reasoning": False,
+                        "max_completion_tokens": 300,
+                    },
+                    timeout=35,
+                )
+                if resp.ok:
+                    txt = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+                    if txt:
+                        return clip(txt, 260)
+            except Exception as e:
+                print(f"Market note ({model_id}) skipped: {e}", flush=True)
+    return ""
+
+
+def format_vision_lines(vis: dict) -> list[str]:
+    if not vis:
+        return []
+    label = VERDICT_LABELS.get(vis["verdict"], vis["verdict"])
+    head = f"• <b>PNG Read:</b> <b>{esc(label)}</b> ({vis['conviction']}/10)"
+    if vis.get("candle_pattern"):
+        head += f"  •  <i>{esc(vis['candle_pattern'])}</i>"
+    out = [head]
+    if vis.get("png_read"):
+        out.append(f"  {esc(vis['png_read'])}")
+    if vis["verdict"] == "PASS":
+        out.append("• <b>Plan:</b> No trade (PASS)")
+    elif vis.get("entry_price") and vis.get("stop_loss") and vis.get("tp1") and vis.get("tp2"):
+        adj = " <i>(auto-adj)</i>" if vis.get("plan_adjusted") else ""
+        out.append(
+            f"• <b>Plan:</b> Buy <b>{fmt_rp(vis['entry_price'])}</b>  |  "
+            f"CL <b>{fmt_rp(vis['stop_loss'])}</b> ({vis['risk_pct']:+.1f}%){adj}"
+        )
+        out.append(
+            f"  TP1 {fmt_rp(vis['tp1'])} ({vis['tp1_pct']:+.1f}%, {vis['rr1']:.2f}x)  |  "
+            f"TP2 {fmt_rp(vis['tp2'])} ({vis['tp2_pct']:+.1f}%, {vis['rr2']:.2f}x)"
+        )
+    if vis.get("catalyst_risk"):
+        out.append(f"• <b>Check:</b> <i>{esc(vis['catalyst_risk'])}</i>")
+    return out
+
+
+def build_brief_blocks(
+    today_wib: str,
+    breadth: dict,
+    market_news: list[str],
+    bullish: list[dict],
+    gorengan: list[dict],
+    gorengan_more: list[dict],
+    dumps: list[dict],
+    market_note: str,
+) -> list[str]:
+    engine_lbl = (
+        "Gemini 4 Neon Vision + Search"
+        if USE_GEMINI
+        else f"Groq {GROQ_VISION_MODEL} Vision"
+    )
+    blocks = [f"<b>IDX MORNING BRIEF</b>\n<i>{esc(today_wib)}  •  {esc(engine_lbl)}</i>"]
+
+    b_lines = [
+        "━━━━━━━━━━━━━━",
+        "<b>MARKET BREADTH</b>",
+        f"• Scanned: {breadth['total_idx_equities_seen']}  |  Liquid: {breadth['regular_passed_filter']}",
+        (
+            f"• Bullish: <b>{breadth['bullish_count']}</b>  |  "
+            f"Neutral: {breadth['neutral_count']}  |  "
+            f"Bearish: {breadth['bearish_count']}"
+        ),
+        f"• Gorengan flagged: {breadth['gorengan_flagged_count']}",
+    ]
+    bearish_list = breadth.get("top_bearish_text_only", [])
+    if bearish_list:
+        weak = ", ".join(f"{b['ticker']} ({b['chg']:+.1f}%)" for b in bearish_list)
+        b_lines.append(f"• Weakest (no chart): {esc(weak)}")
+    if market_note:
+        b_lines.append(f"\n<b>Take:</b> {esc(market_note)}")
+    blocks.append("\n".join(b_lines))
+
+    if market_news:
+        n_lines = ["<b>IDX HEADLINES</b>"]
+        for h in market_news:
+            n_lines.append(f"• {esc(clip(h, 120))}")
+        blocks.append("\n".join(n_lines))
+
+    blocks.append("━━━━━━━━━━━━━━\n<b>TOP BULLISH WATCHLIST</b>")
+    if not bullish:
+        blocks.append("No liquid bullish setups passed today's filter.")
+    for idx, item in enumerate(bullish, 1):
+        t = item["ticker"]
+        stoch_k = fmt_num(item.get("stoch_k"), 0)
+        stoch_d = fmt_num(item.get("stoch_d"), 0)
+        stoch_lbl = STOCH_LABELS.get(item.get("stoch_state", "n/a"), "n/a")
+        news_str = clip(item["news"][0], 105) if item.get("news") else "No ticker-specific headline"
+
+        lines = [
+            f"<b>{idx}. {esc(t)}</b>  •  <b>{fmt_rp(item['close'])}</b> ({item['change_pct']:+.2f}%)",
+            f"• Flow: Val {fmt_num(item['val_b'], 2)}B  •  RelVol {fmt_num(item['rel_vol_10d'], 2)}x",
+            f"• Trend: EMA20 {fmt_num(item['ema20'], 0)}  •  EMA50 {fmt_num(item['ema50'], 0)}",
+            f"• Momentum: RSI {fmt_num(item['rsi14'], 1)}  •  Stoch {stoch_k}/{stoch_d} ({esc(stoch_lbl)})",
+            (
+                f"• Regime: {esc(item['regime'])} (ADX {fmt_num(item.get('adx'), 1)})  •  "
+                f"BB %B {fmt_num(item.get('bb_pct_b'), 2)}  •  ATR {fmt_num(item.get('atr_pct'), 2)}%"
+            ),
+            f"• {esc(format_zones_line(item))}",
+            f"• News: {esc(news_str)}",
+        ]
+        lines.extend(format_vision_lines(item.get("vision", {})))
+        blocks.append("\n".join(lines))
+
+    blocks.append(
+        "━━━━━━━━━━━━━━\n"
+        "<b>GORENGAN RADAR (HIGH RISK)</b>\n"
+        "<i>Unusual-activity proxy + PNG vision — no broker flow, bandarmologi, or live UMA data. Watch 7% ARB lock risk.</i>"
+    )
+    if not gorengan:
+        blocks.append("No active gorengan candidates passed today.")
+    for idx, item in enumerate(gorengan, 1):
+        t = item["ticker"]
+        phase = PHASE_LABELS.get(item.get("gorengan_phase", ""), item.get("gorengan_phase", ""))
+        stoch_k = fmt_num(item.get("stoch_k"), 0)
+        stoch_d = fmt_num(item.get("stoch_d"), 0)
+        news_str = (
+            clip(item["news"][0], 105)
+            if item.get("news")
+            else "No clear news — higher pump/UMA risk"
+        )
+
+        lines = [
+            f"<b>{idx}. {esc(t)}</b>  •  {esc(phase)}  •  <b>{fmt_rp(item['close'])}</b> ({item['change_pct']:+.2f}%)",
+            (
+                f"• Size: MCap {fmt_num(item.get('mcap_b'), 0)}B  •  "
+                f"Val {fmt_num(item['val_b'], 2)}B ({fmt_num(item.get('turnover_pct_mcap'), 2)}%)"
+            ),
+            (
+                f"• Move: 1W {item['perf_w_pct']:+.1f}%  •  "
+                f"RelVol {fmt_num(item['rel_vol_10d'], 2)}x  •  P/E {fmt_num(item.get('pe_ttm'), 1)}"
+            ),
+            (
+                f"• Signals: RSI {fmt_num(item['rsi14'], 1)}  •  "
+                f"Stoch {stoch_k}/{stoch_d}  •  ATR {fmt_num(item.get('atr_pct'), 2)}%"
+            ),
+            f"• {esc(format_zones_line(item))}",
+            f"• News: {esc(news_str)}",
+        ]
+        lines.extend(format_vision_lines(item.get("vision", {})))
+        blocks.append("\n".join(lines))
+
+    if gorengan_more:
+        extra = ", ".join(f"{g['ticker']} ({g['change_pct']:+.1f}%, {g['rel_vol_10d']:.1f}x)" for g in gorengan_more)
+        blocks.append(f"<b>Other Gorengan Flagged:</b> {esc(extra)}")
+
+    if dumps:
+        d_text = ", ".join(f"{d['ticker']} ({d['chg']:+.1f}%, {d['rel_vol']:.1f}x)" for d in dumps)
+        blocks.append(f"<b>Dump Warnings:</b> {esc(d_text)}")
+
+    blocks.append("━━━━━━━━━━━━━━\n<i>Automated screening watchlist — not financial advice.</i>")
+    return blocks
+
+
+def tg_send_blocks(blocks: list[str]) -> None:
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    chunks = []
+    current

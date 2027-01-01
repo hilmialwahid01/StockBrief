@@ -8,15 +8,48 @@ import mplfinance as mpf
 import pandas as pd
 import requests
 import yfinance as yf
-from google import genai
 
 WATCHLIST = ["BBCA.JK", "BBRI.JK", "BMRI.JK", "TLKM.JK", "ASII.JK"]
-MODEL_ID = "gemini-4-hydrogen"
+GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 WIB = timezone(timedelta(hours=7))
 
+def generate_brief(prompt_text: str) -> str:
+    api_key = os.environ["GROQ_API_KEY"]
+    last_err = None
+
+    for model_id in GROQ_MODELS:
+        try:
+            print(f"Calling Groq ({model_id})...", flush=True)
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt_text}],
+                    "temperature": 0.5,
+                    "reasoning_effort": "medium",
+                    "include_reasoning": False,
+                    "max_completion_tokens": 1800,
+                },
+                timeout=45,
+            )
+            if not resp.ok:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+            content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+            if content:
+                return content
+            last_err = ValueError(f"{model_id} returned empty content")
+        except Exception as e:
+            print(f"{model_id} failed: {e}", flush=True)
+            last_err = e
+
+    raise RuntimeError(f"All Groq models failed: {last_err}")
 
 def compute_indicators(df: pd.DataFrame) -> dict:
     close = df["Close"]
@@ -172,12 +205,10 @@ Write a concise plain-text briefing (no Markdown symbols like ** or ##) with:
 Data:
 {json.dumps(results, indent=2)}
 """
-    client = genai.Client()
-    interaction = client.interactions.create(
-        model=MODEL_ID,
-        input=prompt,
-    )
-    tg_send_message(interaction.output_text or "No summary generated.")
+    print(f"Fetched {len(results)} tickers.", flush=True)
+    brief = generate_brief(prompt)
+    print("Sending Telegram briefing...", flush=True)
+    tg_send_message(brief)
 
     for item in results:
         t = item["ticker"]

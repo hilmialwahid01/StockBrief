@@ -1,3 +1,4 @@
+import base64
 import html
 import json
 import os
@@ -17,17 +18,30 @@ import yfinance as yf
 MIN_PRICE = 100                     # Skip stocks below Rp 100
 MIN_VALUE_TRADED = 5_000_000_000    # Min Rp 5B daily value (close * volume)
 MIN_MARKET_CAP = 500_000_000_000    # Min Rp 500B market cap
-TOP_BULLISH = 5                     # Max bullish charts sent
+TOP_BULLISH = 5                     # Max bullish charts sent & PNG-analyzed
 
-# ---- Gorengan Radar Settings (high-risk speculative small/mid-cap proxy) ----
-GOR_MIN_PRICE = 15                  # Matches IDX Rp15+ 35%/7% price tier
-GOR_MIN_VALUE = 1_000_000_000       # Min Rp 1B daily value so it's actually tradable
+# ---- Gorengan Radar Settings (ALL kept; adjust freely) ----
+GOR_MIN_PRICE = 15                  # Matches IDX Rp 15+ tier
+GOR_MIN_VALUE = 1_000_000_000       # Min Rp 1B daily value
 GOR_MAX_MCAP = 5_000_000_000_000    # Below Rp 5T (small / second / third liners)
-TOP_GORENGAN = 3                    # Max gorengan charts sent
+TOP_GORENGAN = 3                    # Top active gorengan charted & PNG-analyzed
 
-# ---- News Settings ----
+# ---- News & Schedule Settings ----
 MARKET_NEWS_LIMIT = 5
 TICKER_NEWS_LIMIT = 2
+SKIP_BEI_HOLIDAYS_ON_CRON = True    # Manual "Run workflow" always runs
+
+# Official BEI 2027 Exchange Holidays (Peng-00169/BEI.POP/09-2026)
+BEI_HOLIDAYS_2027 = {
+    "2027-01-01", "2027-01-05",
+    "2027-02-05",
+    "2027-03-08", "2027-03-09", "2027-03-10", "2027-03-11",
+    "2027-03-12", "2027-03-15", "2027-03-25", "2027-03-26",
+    "2027-05-06", "2027-05-17", "2027-05-18", "2027-05-19", "2027-05-20",
+    "2027-06-01",
+    "2027-08-17",
+    "2027-12-24", "2027-12-31",
+}
 
 TV_SCAN_URL = "https://scanner.tradingview.com/indonesia/scan"
 TV_COLUMNS = [
@@ -58,10 +72,112 @@ TV_COLUMNS = [
     "ATR",
 ]
 
-GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+GROQ_TEXT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
+GROQ_VISION_SLEEP_SEC = 25          # Pacing for 8K TPM free-tier limit (2,048 tok/img)
+GEMINI_VISION_MODEL = "gemini-4-neon"
+
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+USE_GEMINI = bool(GEMINI_API_KEY)
 WIB = timezone(timedelta(hours=7))
+
+STOCH_LABELS = {
+    "BULL_CROSS_OS": "Bullish Cross (OS)",
+    "BULL_CROSS": "Bullish Cross",
+    "BULL_CROSS_OB": "Bullish Cross (OB)",
+    "BEAR_CROSS_OB": "Bearish Cross (OB)",
+    "BEAR_CROSS": "Bearish Cross",
+    "BEAR_CROSS_OS": "Bearish Cross (OS)",
+    "K>D": "K > D",
+    "K<D": "K < D",
+    "n/a": "n/a",
+}
+
+PHASE_LABELS = {
+    "EARLY_SPIKE": "Early Spike",
+    "ACTIVE_WATCH": "Active Watch",
+    "HIGH_CHASE_UMA_RISK": "High Chase / UMA Risk",
+    "DUMP_WARNING": "Dump Warning",
+}
+
+VERDICT_LABELS = {
+    "BUY_WATCH": "BUY WATCH",
+    "WAIT_PULLBACK": "WAIT PULLBACK",
+    "SPECULATIVE_WATCH": "SPECULATIVE WATCH",
+    "PASS": "PASS",
+}
+
+VISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {
+            "type": "string",
+            "enum": ["BUY_WATCH", "WAIT_PULLBACK", "SPECULATIVE_WATCH", "PASS"],
+        },
+        "conviction": {"type": "integer"},
+        "candle_pattern": {"type": "string"},
+        "png_read": {"type": "string"},
+        "catalyst_risk": {"type": "string"},
+        "entry_price": {"type": "number"},
+        "stop_loss": {"type": "number"},
+        "tp1": {"type": "number"},
+    },
+    "required": [
+        "verdict", "conviction", "candle_pattern", "png_read",
+        "catalyst_risk", "entry_price", "stop_loss", "tp1",
+    ],
+}
+
+
+def esc(val) -> str:
+    return html.escape(str(val))
+
+
+def clip(text: str, max_len: int = 110) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= max_len else text[: max_len - 1].rstrip() + "…"
+
+
+def fmt_rp(val) -> str:
+    return "n/a" if val is None else f"Rp {val:,.0f}"
+
+
+def fmt_num(val, dec: int = 0) -> str:
+    return "n/a" if val is None else f"{val:,.{dec}f}"
+
+
+def round_idx_tick(price) -> int:
+    try:
+        p = float(price)
+    except (TypeError, ValueError):
+        return 0
+    if p <= 0:
+        return 0
+    if p < 200:
+        tick = 1
+    elif p < 500:
+        tick = 2
+    elif p < 2000:
+        tick = 5
+    elif p < 5000:
+        tick = 10
+    else:
+        tick = 25
+    return max(tick, int(round(p / tick) * tick))
+
+
+def parse_json_obj(raw: str) -> dict:
+    start, end = raw.find("{"), raw.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return {}
+    try:
+        obj = json.loads(raw[start : end + 1])
+        return obj if isinstance(obj, dict) else {}
+    except json.JSONDecodeError:
+        return {}
 
 
 def fetch_google_news_id(query: str, limit: int = 3) -> list[str]:
@@ -278,10 +394,9 @@ def scan_all_idx() -> tuple[list[dict], list[dict], list[dict], dict]:
             else:
                 bias = "NEUTRAL"
                 neutral_cnt += 1
-            entry = dict(base_entry, bias=bias)
-            regular_candidates.append(entry)
+            regular_candidates.append(dict(base_entry, bias=bias))
 
-        # ---- Branch B: Gorengan / Speculative Unusual-Activity Proxy ----
+        # ---- Branch B: Gorengan Radar (kept 100%) ----
         if (
             close >= GOR_MIN_PRICE
             and val_traded >= GOR_MIN_VALUE
@@ -331,7 +446,6 @@ def scan_all_idx() -> tuple[list[dict], list[dict], list[dict], dict]:
             if pe_r is None or pe_r < 0 or pe_r > 50:
                 g_flags.append("Rich/no P/E")
 
-            # Must show genuine unusual activity (volume OR move) to qualify
             if g_score >= 4 and (rel_vol_f >= 1.8 or abs(change_pct) >= 5 or (turnover_pct or 0) >= 0.5):
                 if change_pct <= -4 and rel_vol_f >= 1.8:
                     phase = "DUMP_WARNING"
@@ -342,15 +456,16 @@ def scan_all_idx() -> tuple[list[dict], list[dict], list[dict], dict]:
                 else:
                     phase = "ACTIVE_WATCH"
 
-                g_entry = dict(
-                    base_entry,
-                    bias="GORENGAN",
-                    gorengan_score=g_score,
-                    gorengan_phase=phase,
-                    turnover_pct_mcap=round(turnover_pct, 2) if turnover_pct is not None else None,
-                    g_flags=g_flags,
+                gorengan_candidates.append(
+                    dict(
+                        base_entry,
+                        bias="GORENGAN",
+                        gorengan_score=g_score,
+                        gorengan_phase=phase,
+                        turnover_pct_mcap=round(turnover_pct, 2) if turnover_pct is not None else None,
+                        g_flags=g_flags,
+                    )
                 )
-                gorengan_candidates.append(g_entry)
 
     bullish = sorted(
         [c for c in regular_candidates if c["bias"] == "BULLISH"],
@@ -374,8 +489,6 @@ def scan_all_idx() -> tuple[list[dict], list[dict], list[dict], dict]:
         "bearish_count": bearish_cnt,
         "gorengan_flagged_count": len(gorengan_candidates),
         "top_bearish_text_only": bearish_summary,
-        "regular_filters": f"Price>=Rp{MIN_PRICE}, Val>=Rp{MIN_VALUE_TRADED//1_000_000_000}B, MCap>=Rp{MIN_MARKET_CAP//1_000_000_000}B",
-        "gorengan_filters": f"Price>=Rp{GOR_MIN_PRICE}, Val>=Rp{GOR_MIN_VALUE//1_000_000_000}B, MCap<Rp{GOR_MAX_MCAP//1_000_000_000_000}T",
     }
     return bullish, gorengan_candidates, bearish_summary, breadth
 
@@ -398,37 +511,96 @@ def enrich_and_chart(item: dict) -> tuple[dict, str | None]:
         if len(df) < 30:
             return item, None
 
+        close = df["Close"]
+        # Indicators computed on full 1y series before slicing 90 bars
+        sma20 = close.rolling(20).mean()
+        std20 = close.rolling(20).std()
+        df["BB_UP"] = sma20 + 2 * std20
+        df["BB_LOW"] = sma20 - 2 * std20
+
         low14 = df["Low"].rolling(14).min()
         high14 = df["High"].rolling(14).max()
-        raw_k = 100 * (df["Close"] - low14) / (high14 - low14).replace(0, float("nan"))
+        raw_k = 100 * (close - low14) / (high14 - low14).replace(0, float("nan"))
         df["STOCH_K"] = raw_k.rolling(3).mean()
         df["STOCH_D"] = df["STOCH_K"].rolling(3).mean()
 
+        delta = close.diff()
+        gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+        loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+        rs = gain / loss.replace(0, 1e-10)
+        df["RSI14"] = 100 - (100 / (1 + rs))
+
+        sup20 = float(df["Low"].tail(20).min())
+        res20 = float(df["High"].tail(20).max())
         item["last_date"] = str(df.index[-1].date())
-        item["support_20d"] = round(float(df["Low"].tail(20).min()), 2)
-        item["resistance_20d"] = round(float(df["High"].tail(20).max()), 2)
+        item["support_20d"] = round(sup20, 2)
+        item["resistance_20d"] = round(res20, 2)
 
         tail = df.tail(90)
         os.makedirs("charts", exist_ok=True)
         path = f"charts/{ticker.replace('.', '_')}.png"
         tag = "GORENGAN" if item.get("bias") == "GORENGAN" else "BULLISH"
 
+        addplots = []
+        panel_ratios = [5.5, 1.5]
+        next_panel = 2
+
+        # Optional Bollinger Band lines on main price panel (panel 0)
+        if tail["BB_UP"].notna().all() and tail["BB_LOW"].notna().all():
+            addplots.extend([
+                mpf.make_addplot(tail["BB_UP"], panel=0, color="gray", linestyle=":", width=0.8),
+                mpf.make_addplot(tail["BB_LOW"], panel=0, color="gray", linestyle=":", width=0.8),
+            ])
+
+        # Stochastic (14, 3, 3) panel
+        if tail["STOCH_K"].notna().sum() >= 10 and tail["STOCH_D"].notna().sum() >= 10:
+            p = next_panel
+            next_panel += 1
+            panel_ratios.append(1.8)
+            addplots.extend([
+                mpf.make_addplot(tail["STOCH_K"], panel=p, color="tab:blue", width=1.1, ylabel="Stoch", ylim=(0, 100), secondary_y=False),
+                mpf.make_addplot(tail["STOCH_D"], panel=p, color="tab:orange", width=1.1, secondary_y=False),
+                mpf.make_addplot(pd.Series(80, index=tail.index), panel=p, color="tab:red", linestyle="--", width=0.7, secondary_y=False),
+                mpf.make_addplot(pd.Series(20, index=tail.index), panel=p, color="tab:green", linestyle="--", width=0.7, secondary_y=False),
+            ])
+
+        # RSI (14) panel
+        if tail["RSI14"].notna().sum() >= 10:
+            p = next_panel
+            next_panel += 1
+            panel_ratios.append(1.6)
+            addplots.extend([
+                mpf.make_addplot(tail["RSI14"], panel=p, color="tab:purple", width=1.1, ylabel="RSI", ylim=(0, 100), secondary_y=False),
+                mpf.make_addplot(pd.Series(70, index=tail.index), panel=p, color="tab:red", linestyle="--", width=0.7, secondary_y=False),
+                mpf.make_addplot(pd.Series(30, index=tail.index), panel=p, color="tab:green", linestyle="--", width=0.7, secondary_y=False),
+            ])
+
         plot_kwargs = dict(
             type="candle",
             mav=(20, 50),
             volume=True,
             style="yahoo",
-            title=f"[{tag}] {ticker} (90D · EMA20/50 · Stoch 14,3,3)",
-            savefig=dict(fname=path, dpi=140, bbox_inches="tight"),
+            figsize=(11, 7.5),
+            hlines=dict(
+                hlines=[sup20, res20],
+                colors=["tab:green", "tab:red"],
+                linestyle="--",
+                linewidths=0.9,
+                alpha=0.8,
+            ),
+            title=f"[{tag}] {ticker} (90D · EMA20/50 · BB · S/R · Stoch · RSI)",
+            savefig=dict(fname=path, dpi=130, bbox_inches="tight"),
         )
-        if tail["STOCH_K"].notna().sum() >= 10 and tail["STOCH_D"].notna().sum() >= 10:
-            plot_kwargs["addplot"] = [
-                mpf.make_addplot(tail["STOCH_K"], panel=2, color="tab:blue", width=1.1, ylabel="Stoch", ylim=(0, 100), secondary_y=False),
-                mpf.make_addplot(tail["STOCH_D"], panel=2, color="tab:orange", width=1.1, secondary_y=False),
-                mpf.make_addplot(pd.Series(80, index=tail.index), panel=2, color="tab:red", linestyle="--", width=0.7, secondary_y=False),
-                mpf.make_addplot(pd.Series(20, index=tail.index), panel=2, color="tab:green", linestyle="--", width=0.7, secondary_y=False),
-            ]
-            plot_kwargs["panel_ratios"] = (6, 2, 2.2)
+        if tail["BB_UP"].notna().all() and tail["BB_LOW"].notna().all():
+            plot_kwargs["fill_between"] = dict(
+                y1=tail["BB_LOW"].values,
+                y2=tail["BB_UP"].values,
+                color="gray",
+                alpha=0.10,
+            )
+        if addplots:
+            plot_kwargs["addplot"] = addplots
+            plot_kwargs["panel_ratios"] = tuple(panel_ratios)
 
         mpf.plot(tail, **plot_kwargs)
         return item, path
@@ -437,134 +609,261 @@ def enrich_and_chart(item: dict) -> tuple[dict, str | None]:
         return item, None
 
 
-STOCH_LABELS = {
-    "BULL_CROSS_OS": "Bullish Cross (OS)",
-    "BULL_CROSS": "Bullish Cross",
-    "BULL_CROSS_OB": "Bullish Cross (OB)",
-    "BEAR_CROSS_OB": "Bearish Cross (OB)",
-    "BEAR_CROSS": "Bearish Cross",
-    "BEAR_CROSS_OS": "Bearish Cross (OS)",
-    "K>D": "K > D",
-    "K<D": "K < D",
-    "n/a": "n/a",
-}
+def build_vision_prompt(item: dict, today_wib: str, has_search: bool) -> str:
+    is_gor = item.get("bias") == "GORENGAN"
+    compact = {
+        "ticker": item["ticker"],
+        "group": item["bias"],
+        "phase": item.get("gorengan_phase"),
+        "close": item["close"],
+        "chg_pct": item["change_pct"],
+        "val_b": item["val_b"],
+        "mcap_b": item.get("mcap_b"),
+        "rel_vol_10d": item["rel_vol_10d"],
+        "ema20": item["ema20"],
+        "ema50": item["ema50"],
+        "rsi14": item["rsi14"],
+        "stoch_k": item.get("stoch_k"),
+        "stoch_d": item.get("stoch_d"),
+        "adx": item.get("adx"),
+        "regime": item["regime"],
+        "bb_pct_b": item.get("bb_pct_b"),
+        "atr_pct": item.get("atr_pct"),
+        "sup_20d": item.get("support_20d"),
+        "res_20d": item.get("resistance_20d"),
+        "news": item.get("news", [])[:2],
+    }
+    search_instr = (
+        f"Use Google Search to check BEI disclosures, UMA, suspensions, rights issues, "
+        f"dividends, or major news for {item['code']} in the last 14 days."
+        if has_search
+        else "Use ONLY the headlines in the JSON below; do NOT invent news, broker flow, or UMA status."
+    )
+    role_rules = (
+        "This is a GORENGAN / speculative small-cap chart. Inspect visually for: "
+        "tight base breakout vs. vertical climax spike, long upper rejection wicks (distribution), "
+        "Bollinger Band overshoot, and volume exhaustion. "
+        "Use verdict SPECULATIVE_WATCH if early/constructive momentum, or PASS if climax/distribution/trap. "
+        "Keep entry/stop_loss/tp1 tight and realistic based on the chart and 20d S/R."
+        if is_gor
+        else "This is a liquid BULLISH swing candidate. Inspect visually for: "
+        "clean uptrend & higher lows, EMA20/50 respect, upper rejection wicks at resistance (red dashed line), "
+        "BB %B stretch, volume confirmation, and Stoch/RSI panel alignment. "
+        "Use BUY_WATCH (clean breakout/pullback), WAIT_PULLBACK (overextended but healthy), or PASS (sloppy/fakeout/rejection)."
+    )
+    return (
+        f"You are a strict IDX technical analyst ({today_wib}).\n"
+        f"Analyze the attached 90-day PNG chart for {item['ticker']} "
+        "(candles, EMA20 blue, EMA50 orange, dotted BB20, dashed green Support/red Resistance, "
+        "Volume, Stochastic 14,3,3, RSI 14).\n"
+        f"{role_rules}\n"
+        f"{search_instr}\n\n"
+        "Return ONLY valid JSON with these exact keys (no markdown fences):\n"
+        '{"verdict":"BUY_WATCH|WAIT_PULLBACK|SPECULATIVE_WATCH|PASS",'
+        '"conviction":1,'
+        '"candle_pattern":"3-6 words naming what you see on the PNG",'
+        '"png_read":"1 concise sentence (max 22 words) describing visual price action, wicks, S/R, and panels",'
+        '"catalyst_risk":"1 short sentence on news/catalyst or red-flag/no-news risk",'
+        '"entry_price":0,"stop_loss":0,"tp1":0}\n'
+        "Set entry_price, stop_loss, tp1 to 0 if verdict is PASS. Never invent broker flow.\n\n"
+        f"Metrics: {json.dumps(compact, separators=(',', ':'))}"
+    )
 
-PHASE_LABELS = {
-    "EARLY_SPIKE": "Early Spike",
-    "ACTIVE_WATCH": "Active Watch",
-    "HIGH_CHASE_UMA_RISK": "High Chase / UMA Risk",
-    "DUMP_WARNING": "Dump Warning",
-}
 
+def normalize_vision_result(raw_obj: dict, item: dict) -> dict:
+    if not raw_obj:
+        return {}
+    verdict = str(raw_obj.get("verdict", "")).upper().strip()
+    if verdict not in VERDICT_LABELS:
+        verdict = "SPECULATIVE_WATCH" if item.get("bias") == "GORENGAN" else "WAIT_PULLBACK"
 
-def esc(val) -> str:
-    return html.escape(str(val))
+    try:
+        conviction = max(1, min(10, int(raw_obj.get("conviction", 5))))
+    except (TypeError, ValueError):
+        conviction = 5
 
+    entry = round_idx_tick(raw_obj.get("entry_price"))
+    sl = round_idx_tick(raw_obj.get("stop_loss"))
+    tp1 = round_idx_tick(raw_obj.get("tp1"))
+    rr = None
+    if verdict != "PASS" and entry > sl > 0 and tp1 > entry:
+        rr = round((tp1 - entry) / (entry - sl), 2)
+    else:
+        entry = sl = tp1 = 0
 
-def clip(text: str, max_len: int = 110) -> str:
-    text = " ".join(str(text).split())
-    return text if len(text) <= max_len else text[: max_len - 1].rstrip() + "…"
-
-
-def fmt_rp(val) -> str:
-    return "n/a" if val is None else f"Rp {val:,.0f}"
-
-
-def fmt_num(val, dec: int = 0) -> str:
-    return "n/a" if val is None else f"{val:,.{dec}f}"
-
-
-def generate_analyst_notes(payload: dict, today_wib: str) -> dict:
-    api_key = os.environ["GROQ_API_KEY"]
-    compact_data = {
-        "breadth": {
-            "total": payload["market_breadth"]["total_idx_equities_seen"],
-            "bullish": payload["market_breadth"]["bullish_count"],
-            "neutral": payload["market_breadth"]["neutral_count"],
-            "bearish": payload["market_breadth"]["bearish_count"],
-        },
-        "idx_headlines": payload["idx_headlines"],
-        "bullish": [
-            {
-                "t": s["ticker"],
-                "chg": s["change_pct"],
-                "rsi": s["rsi14"],
-                "stoch": s["stoch_state"],
-                "adx": s["adx"],
-                "regime": s["regime"],
-                "bb_b": s["bb_pct_b"],
-                "rel_vol": s["rel_vol_10d"],
-                "sup": s.get("support_20d"),
-                "res": s.get("resistance_20d"),
-                "news": s.get("news", [])[:1],
-            }
-            for s in payload["top_bullish"]
-        ],
-        "gorengan": [
-            {
-                "t": s["ticker"],
-                "phase": s["gorengan_phase"],
-                "chg": s["change_pct"],
-                "w_chg": s["perf_w_pct"],
-                "turnover": s.get("turnover_pct_mcap"),
-                "rel_vol": s["rel_vol_10d"],
-                "rsi": s["rsi14"],
-                "news": s.get("news", [])[:1],
-            }
-            for s in payload["gorengan_radar"]
-        ],
+    return {
+        "verdict": verdict,
+        "conviction": conviction,
+        "candle_pattern": clip(raw_obj.get("candle_pattern", ""), 55),
+        "png_read": clip(raw_obj.get("png_read", ""), 180),
+        "catalyst_risk": clip(raw_obj.get("catalyst_risk", ""), 140),
+        "entry_price": entry,
+        "stop_loss": sl,
+        "tp1": tp1,
+        "rr": rr,
     }
 
-    prompt_text = f"""
-You are a concise IDX technical analyst ({today_wib}).
-Using ONLY the JSON below, return ONLY valid JSON (no Markdown fences, no extra prose):
-{{
-  "market_note": "1-2 short plain sentences summarizing breadth and IDX mood.",
-  "notes": {{
-    "TICKER.JK": "1 short sentence (max 18 words) on the setup, risk (overbought/sideways/no news), or caution."
-  }}
-}}
-Include every ticker from bullish and gorengan. Do NOT invent prices, broker flow, or news.
 
-Data:
-{json.dumps(compact_data, separators=(",", ":"))}
-"""
+def analyze_png_with_gemini(item: dict, chart_path: str, today_wib: str) -> dict:
+    from google import genai
 
-    for model_id in GROQ_MODELS:
+    with open(chart_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    prompt = build_vision_prompt(item, today_wib, has_search=True)
+    client = genai.Client(http_options={"timeout": 120000})
+    print(f"PNG Vision [Gemini {GEMINI_VISION_MODEL}] -> {item['ticker']}...", flush=True)
+    interaction = client.interactions.create(
+        model=GEMINI_VISION_MODEL,
+        input=[
+            {"type": "text", "text": prompt},
+            {"type": "image", "data": img_b64, "mime_type": "image/png"},
+        ],
+        tools=[{"type": "google_search"}],
+        generation_config={"thinking_level": "medium"},
+        cache_control={"mode": "off"},
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": VISION_SCHEMA,
+        },
+        store=False,
+    )
+    return normalize_vision_result(parse_json_obj(interaction.output_text or ""), item)
+
+
+def analyze_png_with_groq(item: dict, chart_path: str, today_wib: str) -> dict:
+    with open(chart_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    prompt = build_vision_prompt(item, today_wib, has_search=False)
+    for attempt in range(3):
         try:
-            print(f"Calling Groq ({model_id})...", flush=True)
+            print(f"PNG Vision [Groq {GROQ_VISION_MODEL}] -> {item['ticker']} (try {attempt+1})...", flush=True)
             resp = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={
-                    "Authorization": f"Bearer {api_key}",
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
                     "Content-Type": "application/json",
                 },
                 json={
-                    "model": model_id,
-                    "messages": [{"role": "user", "content": prompt_text}],
+                    "model": GROQ_VISION_MODEL,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                                },
+                            ],
+                        }
+                    ],
                     "temperature": 0.3,
                     "reasoning_effort": "low",
-                    "include_reasoning": False,
-                    "max_completion_tokens": 1200,
+                    "reasoning_format": "hidden",
+                    "response_format": {"type": "json_object"},
+                    "max_completion_tokens": 900,
                 },
-                timeout=45,
+                timeout=60,
             )
+            if resp.status_code == 429 and attempt < 2:
+                wait_s = int(float(resp.headers.get("retry-after", "25"))) + 2
+                print(f"Groq vision 429 — sleeping {wait_s}s...", flush=True)
+                time.sleep(min(wait_s, 65))
+                continue
             if not resp.ok:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:260]}")
             raw = (resp.json()["choices"][0]["message"].get("content") or "").strip()
-            start, end = raw.find("{"), raw.rfind("}")
-            if start == -1 or end == -1:
-                raise ValueError("Model did not return JSON")
-            parsed = json.loads(raw[start : end + 1])
-            if isinstance(parsed, dict) and isinstance(parsed.get("notes"), dict):
-                return {
-                    "market_note": str(parsed.get("market_note") or "").strip(),
-                    "notes": {str(k): str(v).strip() for k, v in parsed["notes"].items()},
-                }
+            return normalize_vision_result(parse_json_obj(raw), item)
         except Exception as e:
-            print(f"{model_id} failed: {e}", flush=True)
+            print(f"Groq vision error on {item['ticker']}: {e}", flush=True)
+            if attempt < 2:
+                time.sleep(4)
+    return {}
 
-    return {"market_note": "", "notes": {}}
+
+def analyze_chart_png(item: dict, chart_path: str, today_wib: str) -> dict:
+    try:
+        if USE_GEMINI:
+            return analyze_png_with_gemini(item, chart_path, today_wib)
+        if GROQ_API_KEY:
+            return analyze_png_with_groq(item, chart_path, today_wib)
+    except Exception as e:
+        print(f"Vision analysis failed for {item['ticker']}: {e}", flush=True)
+    return {}
+
+
+def generate_market_note(breadth: dict, market_news: list[str], today_wib: str) -> str:
+    prompt_text = (
+        f"You are a concise IDX market strategist ({today_wib}). "
+        "Using ONLY the data below, write 1-2 short plain sentences summarizing "
+        "overall IDX breadth and headline tone. Return ONLY the plain text.\n\n"
+        f"Breadth: {json.dumps(breadth, separators=(',', ':'))}\n"
+        f"Headlines: {json.dumps(market_news, separators=(',', ':'))}"
+    )
+    if USE_GEMINI:
+        try:
+            from google import genai
+            client = genai.Client(http_options={"timeout": 45000})
+            inter = client.interactions.create(
+                model="gemini-helium",
+                input=prompt_text,
+                generation_config={"thinking_level": "minimal"},
+                store=False,
+            )
+            return clip(inter.output_text or "", 260)
+        except Exception as e:
+            print(f"Gemini market note skipped: {e}", flush=True)
+
+    if GROQ_API_KEY:
+        for model_id in GROQ_TEXT_MODELS:
+            try:
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": prompt_text}],
+                        "temperature": 0.3,
+                        "reasoning_effort": "low",
+                        "include_reasoning": False,
+                        "max_completion_tokens": 300,
+                    },
+                    timeout=35,
+                )
+                if resp.ok:
+                    txt = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+                    if txt:
+                        return clip(txt, 260)
+            except Exception as e:
+                print(f"Market note ({model_id}) skipped: {e}", flush=True)
+    return ""
+
+
+def format_vision_lines(vis: dict) -> list[str]:
+    if not vis:
+        return []
+    label = VERDICT_LABELS.get(vis["verdict"], vis["verdict"])
+    head = f"• <b>PNG Read:</b> <b>{esc(label)}</b> ({vis['conviction']}/10)"
+    if vis.get("candle_pattern"):
+        head += f"  •  <i>{esc(vis['candle_pattern'])}</i>"
+    out = [head]
+    if vis.get("png_read"):
+        out.append(f"  {esc(vis['png_read'])}")
+    if vis.get("entry_price") and vis.get("stop_loss") and vis.get("tp1"):
+        rr_txt = f"  •  R:R {vis['rr']:.2f}x" if vis.get("rr") else ""
+        out.append(
+            f"• <b>Plan:</b> Entry {fmt_rp(vis['entry_price'])}  |  "
+            f"SL {fmt_rp(vis['stop_loss'])}  |  TP1 {fmt_rp(vis['tp1'])}{rr_txt}"
+        )
+    if vis.get("catalyst_risk"):
+        out.append(f"• <b>Check:</b> <i>{esc(vis['catalyst_risk'])}</i>")
+    return out
 
 
 def build_brief_blocks(
@@ -573,16 +872,18 @@ def build_brief_blocks(
     market_news: list[str],
     bullish: list[dict],
     gorengan: list[dict],
+    gorengan_more: list[dict],
     dumps: list[dict],
-    ai: dict,
+    market_note: str,
 ) -> list[str]:
-    notes = ai.get("notes", {})
-    blocks = []
+    engine_lbl = (
+        "Gemini 4 Neon Vision + Search"
+        if USE_GEMINI
+        else f"Groq {GROQ_VISION_MODEL} Vision"
+    )
+    blocks = [f"<b>IDX MORNING BRIEF</b>\n<i>{esc(today_wib)}  •  {esc(engine_lbl)}</i>"]
 
-    # 1. Header
-    blocks.append(f"<b>IDX MORNING BRIEF</b>\n<i>{esc(today_wib)}</i>")
-
-    # 2. Market Breadth
+    # 1. Market Breadth
     b_lines = [
         "━━━━━━━━━━━━━━",
         "<b>MARKET BREADTH</b>",
@@ -597,19 +898,19 @@ def build_brief_blocks(
     bearish_list = breadth.get("top_bearish_text_only", [])
     if bearish_list:
         weak = ", ".join(f"{b['ticker']} ({b['chg']:+.1f}%)" for b in bearish_list)
-        b_lines.append(f"• Weakest (skip): {esc(weak)}")
-    if ai.get("market_note"):
-        b_lines.append(f"\n<b>Take:</b> {esc(clip(ai['market_note'], 260))}")
+        b_lines.append(f"• Weakest (no chart): {esc(weak)}")
+    if market_note:
+        b_lines.append(f"\n<b>Take:</b> {esc(market_note)}")
     blocks.append("\n".join(b_lines))
 
-    # 3. IDX Headlines
+    # 2. IDX Headlines
     if market_news:
         n_lines = ["<b>IDX HEADLINES</b>"]
         for h in market_news:
             n_lines.append(f"• {esc(clip(h, 120))}")
         blocks.append("\n".join(n_lines))
 
-    # 4. Top Bullish Watchlist
+    # 3. Top Bullish Watchlist
     blocks.append("━━━━━━━━━━━━━━\n<b>TOP BULLISH WATCHLIST</b>")
     if not bullish:
         blocks.append("No liquid bullish setups passed today's filter.")
@@ -632,18 +933,16 @@ def build_brief_blocks(
                 f"BB %B {fmt_num(item.get('bb_pct_b'), 2)}  •  ATR {fmt_num(item.get('atr_pct'), 2)}%"
             ),
             f"• Levels: Sup {sup}  •  Res {res}",
-            f"• Invalidation: Close below {sup}",
             f"• News: {esc(news_str)}",
         ]
-        if notes.get(t):
-            lines.append(f"• Note: <i>{esc(clip(notes[t], 160))}</i>")
+        lines.extend(format_vision_lines(item.get("vision", {})))
         blocks.append("\n".join(lines))
 
-    # 5. Gorengan Radar
+    # 4. Gorengan Radar (ALL kept)
     blocks.append(
         "━━━━━━━━━━━━━━\n"
         "<b>GORENGAN RADAR (HIGH RISK)</b>\n"
-        "<i>Unusual-activity proxy only — no broker flow, bandarmologi, or live UMA data.</i>"
+        "<i>Unusual-activity proxy + PNG vision — no broker flow, bandarmologi, or live UMA data.</i>"
     )
     if not gorengan:
         blocks.append("No active gorengan candidates passed today.")
@@ -675,18 +974,19 @@ def build_brief_blocks(
                 f"Stoch {stoch_k}/{stoch_d}  •  ATR {fmt_num(item.get('atr_pct'), 2)}%"
             ),
             f"• Levels: Sup {sup}  •  Res {res}",
-            f"• Risk: Tight stop below {sup} (watch ARA/ARB)",
             f"• News: {esc(news_str)}",
         ]
-        if notes.get(t):
-            lines.append(f"• Note: <i>{esc(clip(notes[t], 160))}</i>")
+        lines.extend(format_vision_lines(item.get("vision", {})))
         blocks.append("\n".join(lines))
+
+    if gorengan_more:
+        extra = ", ".join(f"{g['ticker']} ({g['change_pct']:+.1f}%, {g['rel_vol_10d']:.1f}x)" for g in gorengan_more)
+        blocks.append(f"<b>Other Gorengan Flagged:</b> {esc(extra)}")
 
     if dumps:
         d_text = ", ".join(f"{d['ticker']} ({d['chg']:+.1f}%, {d['rel_vol']:.1f}x)" for d in dumps)
         blocks.append(f"<b>Dump Warnings:</b> {esc(d_text)}")
 
-    # 6. Footer
     blocks.append("━━━━━━━━━━━━━━\n<i>Automated screening watchlist — not financial advice.</i>")
     return blocks
 
@@ -741,6 +1041,15 @@ def tg_send_photo(photo_path: str, caption_html: str) -> None:
 
 
 def main() -> None:
+    now_wib = datetime.now(WIB)
+    if (
+        SKIP_BEI_HOLIDAYS_ON_CRON
+        and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+        and now_wib.strftime("%Y-%m-%d") in BEI_HOLIDAYS_2027
+    ):
+        print(f"Skipping scheduled run: {now_wib.date()} is an official BEI holiday.", flush=True)
+        return
+
     bullish, gorengan_all, _, breadth = scan_all_idx()
     print(f"Breadth: {breadth}", flush=True)
 
@@ -749,7 +1058,7 @@ def main() -> None:
         return
 
     bullish_tickers = {b["ticker"] for b in bullish}
-    gorengan_active = sorted(
+    gorengan_ranked = sorted(
         [
             g
             for g in gorengan_all
@@ -761,7 +1070,9 @@ def main() -> None:
             x["rel_vol_10d"],
         ),
         reverse=True,
-    )[:TOP_GORENGAN]
+    )
+    gorengan_active = gorengan_ranked[:TOP_GORENGAN]
+    gorengan_more = gorengan_ranked[TOP_GORENGAN : TOP_GORENGAN + 8]
 
     gorengan_dumps = [
         {"ticker": g["ticker"], "chg": g["change_pct"], "rel_vol": g["rel_vol_10d"]}
@@ -778,45 +1089,45 @@ def main() -> None:
         limit=MARKET_NEWS_LIMIT,
     )
 
+    today_wib = now_wib.strftime("%d %b %Y, %H:%M WIB")
     chart_targets = bullish + gorengan_active
     enriched_bullish = []
     enriched_gorengan = []
     chart_paths = {}
 
-    for item in chart_targets:
+    for idx, item in enumerate(chart_targets):
         enriched, path = enrich_and_chart(item)
         raw_news = fetch_google_news_id(
             f'"{item["code"]}" (saham OR emiten OR BEI OR IHSG) when:7d',
             limit=4,
         )
-        # Keep only headlines that explicitly mention the 4-letter ticker code
         enriched["news"] = [h for h in raw_news if item["code"] in h.upper()][:TICKER_NEWS_LIMIT]
+
         if path:
             chart_paths[enriched["ticker"]] = path
+            if not USE_GEMINI and idx > 0 and GROQ_API_KEY:
+                print(f"Pacing {GROQ_VISION_SLEEP_SEC}s for Groq vision TPM limit...", flush=True)
+                time.sleep(GROQ_VISION_SLEEP_SEC)
+            enriched["vision"] = analyze_chart_png(enriched, path, today_wib)
+        else:
+            enriched["vision"] = {}
+
         if enriched["bias"] == "BULLISH":
             enriched_bullish.append(enriched)
         else:
             enriched_gorengan.append(enriched)
         time.sleep(0.5)
 
-    today_wib = datetime.now(WIB).strftime("%d %b %Y, %H:%M WIB")
-    payload = {
-        "market_breadth": breadth,
-        "idx_headlines": market_news,
-        "top_bullish": enriched_bullish,
-        "gorengan_radar": enriched_gorengan,
-        "gorengan_dump_warnings": gorengan_dumps,
-    }
-
-    ai = generate_analyst_notes(payload, today_wib)
+    market_note = generate_market_note(breadth, market_news, today_wib)
     blocks = build_brief_blocks(
         today_wib,
         breadth,
         market_news,
         enriched_bullish,
         enriched_gorengan,
+        gorengan_more,
         gorengan_dumps,
-        ai,
+        market_note,
     )
     print("Sending Telegram briefing...", flush=True)
     tg_send_blocks(blocks)
@@ -829,15 +1140,24 @@ def main() -> None:
         res = fmt_rp(item.get("resistance_20d"))
         stoch_str = f"{fmt_num(item.get('stoch_k'), 0)}/{fmt_num(item.get('stoch_d'), 0)}"
         headline_line = (
-            clip(item["news"][0], 110) if item.get("news") else "No ticker-specific headline"
+            clip(item["news"][0], 95) if item.get("news") else "No ticker-specific headline"
         )
+        vis = item.get("vision", {})
+        vis_line = ""
+        if vis:
+            v_lbl = VERDICT_LABELS.get(vis["verdict"], vis["verdict"])
+            pat = f" • {clip(vis['candle_pattern'], 45)}" if vis.get("candle_pattern") else ""
+            vis_line = f"\n<b>PNG:</b> {esc(v_lbl)} ({vis['conviction']}/10){esc(pat)}"
+            if vis.get("png_read"):
+                vis_line += f"\n<i>{esc(clip(vis['png_read'], 150))}</i>"
 
         if item["bias"] == "BULLISH":
             caption = (
                 f"<b>BULLISH • {esc(t)}</b> (Score {item['score']:+d})\n"
                 f"Close: <b>{fmt_rp(item['close'])}</b> ({item['change_pct']:+.2f}%) | Val: Rp {fmt_num(item['val_b'], 2)}B\n"
                 f"RSI: {fmt_num(item['rsi14'], 1)} | Stoch: {stoch_str} | ADX: {fmt_num(item.get('adx'), 1)} | RelVol: {fmt_num(item['rel_vol_10d'], 2)}x\n"
-                f"Sup: {sup} | Res: {res} | ATR: {fmt_num(item.get('atr_pct'), 2)}%\n"
+                f"Sup: {sup} | Res: {res} | ATR: {fmt_num(item.get('atr_pct'), 2)}%"
+                f"{vis_line}\n"
                 f"<i>News: {esc(headline_line)}</i>"
             )
         else:
@@ -846,7 +1166,8 @@ def main() -> None:
                 f"<b>GORENGAN • {esc(t)}</b> [{esc(phase)}]\n"
                 f"Close: <b>{fmt_rp(item['close'])}</b> ({item['change_pct']:+.2f}% | 1W {item['perf_w_pct']:+.1f}%)\n"
                 f"MCap: Rp {fmt_num(item.get('mcap_b'), 0)}B | Val: Rp {fmt_num(item['val_b'], 2)}B | RelVol: {fmt_num(item['rel_vol_10d'], 2)}x\n"
-                f"RSI: {fmt_num(item['rsi14'], 1)} | Stoch: {stoch_str} | Sup: {sup} | Res: {res}\n"
+                f"RSI: {fmt_num(item['rsi14'], 1)} | Stoch: {stoch_str} | Sup: {sup} | Res: {res}"
+                f"{vis_line}\n"
                 f"<i>News: {esc(headline_line)}</i>"
             )
         tg_send_photo(chart_paths[t], caption)

@@ -1,6 +1,6 @@
 yfinance
 pandas
 mplfinance
-google-genai>=3.12.
+google-genai>=3.12.0
 requests
 six>=1.16.0

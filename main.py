@@ -1015,4 +1015,7 @@ def build_vision_prompt(item: dict, today_wib: str, has_search: bool) -> str:
         '"png_read":"1 concise sentence (max 22 words) describing visual price action, wicks, S/R anchors, and panels",'
         '"catalyst_risk":"1 short sentence on news/catalyst or red-flag/no-news risk",'
         '"entry_price":0,"stop_loss":0,"tp1":0,"tp2":0}\n'
-        "Set entry_price, stop_loss, tp1, tp2 to 0 ONLY if verdict is PASS. Never invent broker flow.\
+        "Set entry_price, stop_loss, tp1, tp2 to 0 ONLY if verdict is PASS. Never invent broker flow."
+        "\n\n"
+        f"Metrics: {json.dumps(compact, separators=(',', ':'))}"
+    )

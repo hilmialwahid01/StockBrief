@@ -4,6 +4,19 @@ on:
   schedule:
     - cron: '37 0 * * 1-5'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - evaluate_only
+          - dry_run
+
+permissions:
+  contents: write
 
 jobs:
   analyze:
@@ -29,4 +42,35 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python main.py
+          BROKER_SUMMARY_PROVIDER: ${{ vars.BROKER_SUMMARY_PROVIDER }}
+          INDEXALPHA_API_KEY: ${{ secrets.INDEXALPHA_API_KEY }}
+          INVEZGO_API_KEY: ${{ secrets.INVEZGO_API_KEY }}
+          STOCKBIT_BEARER_TOKEN: ${{ secrets.STOCKBIT_BEARER_TOKEN }}
+          BROKER_SUMMARY_API_URL: ${{ secrets.BROKER_SUMMARY_API_URL }}
+          BROKER_SUMMARY_API_KEY: ${{ secrets.BROKER_SUMMARY_API_KEY }}
+          BROKER_SUMMARY_WINDOW_DAYS: ${{ vars.BROKER_SUMMARY_WINDOW_DAYS }}
+          BROKER_SUMMARY_MAX_TICKERS: ${{ vars.BROKER_SUMMARY_MAX_TICKERS }}
+          BROKER_SUMMARY_FETCH_FOREIGN: ${{ vars.BROKER_SUMMARY_FETCH_FOREIGN }}
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          if [ "$MODE" = "evaluate_only" ]; then
+            python main.py --evaluate-only
+          elif [ "$MODE" = "dry_run" ]; then
+            python main.py --dry-run --no-save-trades
+          else
+            python main.py
+          fi
+
+      - name: Commit updated paper-trade ledger
+        if: github.event.inputs.mode != 'dry_run'
+        run: |
+          if [ -n "$(git status --porcelain data/paper_trades.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/paper_trades.json
+            git commit -m "chore: update paper trade ledger [skip ci]"
+            git pull --rebase
+            git push
+          else
+            echo "No changes to data/paper_trades.json"
+          fi

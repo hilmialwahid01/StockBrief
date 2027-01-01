@@ -1,3 +1,4 @@
+import argparse
 import base64
 import html
 import json
@@ -5,7 +6,7 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from urllib.parse import quote
 
 import matplotlib
@@ -15,6 +16,25 @@ import mplfinance as mpf
 import pandas as pd
 import requests
 import yfinance as yf
+
+from broker_feed import (
+    BEI_HOLIDAYS_2027,
+    WIB,
+    fetch_broker_summaries,
+    format_broker_brief_line,
+    format_broker_compact_badge,
+    update_broker_close_delta,
+)
+from paper_tracker import (
+    DEFAULT_LEDGER_PATH,
+    compute_tracker_stats,
+    evaluate_open_trades,
+    format_tracker_cli_report,
+    format_tracker_telegram_block,
+    load_ledger,
+    record_signals,
+    save_ledger,
+)
 
 # ---- Main Bullish Scanner Settings ----
 MIN_PRICE = 100                     # Skip stocks below Rp 100
@@ -35,18 +55,6 @@ MARKET_NEWS_LIMIT = 5
 TICKER_NEWS_LIMIT = 2
 SKIP_BEI_HOLIDAYS_ON_CRON = True    # Manual "Run workflow" always runs
 
-# BEI 2027 weekday holiday dates
-BEI_HOLIDAYS_2027 = {
-    "2027-01-01", "2027-01-05",
-    "2027-02-05",
-    "2027-03-08", "2027-03-09", "2027-03-10", "2027-03-11",
-    "2027-03-12", "2027-03-15", "2027-03-25", "2027-03-26",
-    "2027-05-06", "2027-05-17", "2027-05-18", "2027-05-19", "2027-05-20",
-    "2027-06-01",
-    "2027-08-17",
-    "2027-12-24", "2027-12-31",
-}
-
 TV_SCAN_URL = "https://scanner.tradingview.com/indonesia/scan"
 TV_COLUMNS = [
     "name", "close", "change", "volume", "average_volume_30d_calc",
@@ -61,12 +69,11 @@ GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
 GROQ_VISION_SLEEP_SEC = 25
 GEMINI_VISION_MODEL = "gemini-4-neon"
 
-TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 USE_GEMINI = bool(GEMINI_API_KEY)
-WIB = timezone(timedelta(hours=7))
 
 STOCH_LABELS = {
     "BULL_CROSS_OS": "Bullish Cross (OS)",
@@ -754,6 +761,13 @@ def render_chart_png(
             ax_price.axhline(sup20, color="#2e7d32", linestyle=":", linewidth=0.85, alpha=0.55, zorder=1)
             ax_price.axhline(res20, color="#c62828", linestyle=":", linewidth=0.85, alpha=0.55, zorder=1)
 
+        bs = item.get("broker_summary") or None
+        if bs:
+            b_avg = bs.get("top3_buy_avg")
+            if b_avg is not None and y_lo <= float(b_avg) <= y_hi:
+                ax_price.axhline(float(b_avg), color="#d97706", linestyle="-.", linewidth=1.0, alpha=0.75, zorder=2)
+                visible_sr.append((f"B.Avg {round_idx_tick(b_avg):,}", float(b_avg), "#b45309"))
+
         if has_plan:
             v_lbl = VERDICT_LABELS.get(plan["verdict"], plan["verdict"])
             box_start = last_x + 0.3
@@ -833,6 +847,24 @@ def render_chart_png(
                 banner_str = f"VERDICT: PASS ({plan['conviction']}/10) — NO TRADE PLAN  |  Ref S1: {ref_s}  •  Ref R1: {ref_r}"
                 banner_bg, banner_fg, banner_edge = "#fee2e2", "#991b1b", "#ef4444"
 
+        if bs:
+            badge_txt = format_broker_compact_badge(bs)
+            if badge_txt:
+                accdist = bs.get("accdist_status", "NEUTRAL")
+                if accdist in ("BIG_ACC", "ACC"):
+                    b_bg, b_fg, b_edge = "#dcfce7", "#14532d", "#22c55e"
+                elif accdist in ("BIG_DIST", "DIST"):
+                    b_bg, b_fg, b_edge = "#fee2e2", "#991b1b", "#ef4444"
+                else:
+                    b_bg, b_fg, b_edge = "#f1f5f9", "#334155", "#94a3b8"
+                ax_price.text(
+                    0.015, 0.035, badge_txt,
+                    transform=ax_price.transAxes, ha="left", va="bottom",
+                    fontsize=7.0, fontweight="bold", color=b_fg,
+                    bbox=dict(boxstyle="round,pad=0.28", facecolor=b_bg, edgecolor=b_edge, linewidth=0.8, alpha=0.93),
+                    zorder=6,
+                )
+
         top_y = ax_price.get_position().y1
         fig.text(
             0.5, top_y + (0.056 if banner_str else 0.020), title_str,
@@ -884,11 +916,42 @@ def build_vision_prompt(item: dict, today_wib: str, has_search: bool) -> str:
         "res_90d": item.get("resistance_90d"),
         "news": item.get("news", [])[:2],
     }
+    bs = item.get("broker_summary") or None
+    if bs:
+        compact["broker_summary"] = {
+            "accdist": bs.get("accdist_status"),
+            "top3_ratio_pct": bs.get("top3_ratio_pct"),
+            "top_buyers": bs.get("top_buyers", []),
+            "top_sellers": bs.get("top_sellers", []),
+            "top3_buy_avg": bs.get("top3_buy_avg"),
+            "close_vs_top3_avg_pct": bs.get("close_vs_top3_avg_pct"),
+            "foreign_net_b": bs.get("foreign_net_b"),
+            "foreign_flow_source": bs.get("foreign_flow_source"),
+            "retail_absorption_warning": bs.get("retail_absorption_warning"),
+            "from_date": bs.get("from_date"),
+            "to_date": bs.get("to_date"),
+        }
+
+    if bs:
+        broker_instr = (
+            "Factor in the provided EOD broker_summary: prefer setups with ACC/BIG_ACC and close near top3_buy_avg; "
+            "downgrade conviction or use PASS if BIG_DIST or retail_absorption_warning conflicts with a breakout. "
+            "Do NOT fabricate broker codes beyond the broker_summary provided."
+        )
+        no_fab_tail = "Set entry_price, stop_loss, tp1, tp2 to 0 ONLY if verdict is PASS. Do NOT fabricate broker codes beyond the broker_summary provided.\n\n"
+    else:
+        broker_instr = ""
+        no_fab_tail = "Set entry_price, stop_loss, tp1, tp2 to 0 ONLY if verdict is PASS. Never invent broker flow.\n\n"
+
     search_instr = (
         f"Use Google Search to check BEI disclosures, UMA, suspensions, rights issues, "
         f"dividends, or major news for {item['code']} in the last 14 days."
         if has_search
-        else "Use ONLY the headlines in the JSON below; do NOT invent news, broker flow, or UMA status."
+        else (
+            "Use ONLY the headlines in the JSON below; do NOT invent news or UMA status."
+            if bs
+            else "Use ONLY the headlines in the JSON below; do NOT invent news, broker flow, or UMA status."
+        )
     )
     sr_rules = (
         "Anchor your trading plan strictly to the nearby pivot S/R zones in the JSON (dotted S1-S3 & R1-R3 on the PNG):\n"
@@ -913,12 +976,14 @@ def build_vision_prompt(item: dict, today_wib: str, has_search: bool) -> str:
             + sr_rules
         )
 
+    broker_block = f"{broker_instr}\n" if broker_instr else ""
     return (
         f"You are a strict IDX technical analyst ({today_wib}).\n"
         f"Analyze the attached 90-day PNG chart for {item['ticker']} "
         "(candles, EMA20 blue, EMA50 orange, dotted BB20, dotted green S1-S3 / red R1-R3 pivot zones, "
         "Volume, Stochastic 14,3,3, RSI 14).\n"
         f"{role_rules}\n"
+        f"{broker_block}"
         f"{search_instr}\n\n"
         "Return ONLY valid JSON with these exact keys (no markdown fences):\n"
         '{"verdict":"BUY_WATCH|WAIT_PULLBACK|SPECULATIVE_WATCH|PASS",'
@@ -927,7 +992,7 @@ def build_vision_prompt(item: dict, today_wib: str, has_search: bool) -> str:
         '"png_read":"1 concise sentence (max 22 words) describing visual price action, wicks, S/R anchors, and panels",'
         '"catalyst_risk":"1 short sentence on news/catalyst or red-flag/no-news risk",'
         '"entry_price":0,"stop_loss":0,"tp1":0,"tp2":0}\n'
-        "Set entry_price, stop_loss, tp1, tp2 to 0 ONLY if verdict is PASS. Never invent broker flow.\n\n"
+        f"{no_fab_tail}"
         f"Metrics: {json.dumps(compact, separators=(',', ':'))}"
     )
 
@@ -1212,9 +1277,14 @@ def build_brief_blocks(
     gorengan_more: list[dict],
     dumps: list[dict],
     market_note: str,
+    broker_meta: dict | None = None,
+    tracker_stats: dict | None = None,
+    tracker_events: dict | None = None,
 ) -> list[str]:
     engine_lbl = "Gemini 4 Neon Vision + Search" if USE_GEMINI else f"Groq {GROQ_VISION_MODEL} Vision"
     blocks = [f"<b>IDX MORNING BRIEF</b>\n<i>{esc(today_wib)}  •  {esc(engine_lbl)}</i>"]
+
+    broker_active = bool(broker_meta and broker_meta.get("fetched_count", 0) > 0)
 
     b_lines = [
         "━━━━━━━━━━━━━━",
@@ -1231,9 +1301,35 @@ def build_brief_blocks(
     if bearish_list:
         weak = ", ".join(f"{b['ticker']} ({b['chg']:+.1f}%)" for b in bearish_list)
         b_lines.append(f"• Weakest (no chart): {esc(weak)}")
+
+    if broker_active and broker_meta is not None:
+        acc_cnt = neu_cnt = dist_cnt = 0
+        for item in bullish + gorengan:
+            bs = item.get("broker_summary")
+            if not bs:
+                continue
+            st = bs.get("accdist_status", "NEUTRAL")
+            if st in ("BIG_ACC", "ACC"):
+                acc_cnt += 1
+            elif st in ("BIG_DIST", "DIST"):
+                dist_cnt += 1
+            else:
+                neu_cnt += 1
+        d_from = broker_meta.get("from_date", "")
+        d_to = broker_meta.get("to_date", "")
+        d_lbl = d_to if d_from == d_to else f"{d_from}..{d_to}"
+        b_lines.append(
+            f"• Broker Feed ({esc(broker_meta.get('provider', 'n/a'))} · {esc(d_lbl)}): "
+            f"{acc_cnt} Acc / {neu_cnt} Neu / {dist_cnt} Dist "
+            f"({broker_meta.get('fetched_count', 0)}/{broker_meta.get('requested_count', broker_meta.get('fetched_count', 0))})"
+        )
+
     if market_note:
         b_lines.append(f"\n<b>Take:</b> {esc(market_note)}")
     blocks.append("\n".join(b_lines))
+
+    if tracker_stats is not None:
+        blocks.append(format_tracker_telegram_block(tracker_stats, tracker_events))
 
     if market_news:
         n_lines = ["<b>IDX HEADLINES</b>"]
@@ -1261,15 +1357,23 @@ def build_brief_blocks(
                 f"BB %B {fmt_num(item.get('bb_pct_b'), 2)}  •  ATR {fmt_num(item.get('atr_pct'), 2)}%"
             ),
             f"• {esc(format_zones_line(item))}",
-            f"• News: {esc(news_str)}",
         ]
+        broker_line = format_broker_brief_line(item.get("broker_summary"))
+        if broker_line:
+            lines.append(f"• <b>Broker:</b> {esc(broker_line)}")
+        lines.append(f"• News: {esc(news_str)}")
         lines.extend(format_vision_lines(item.get("vision", {})))
         blocks.append("\n".join(lines))
 
+    gor_note = (
+        "<i>Unusual-activity proxy + EOD broker summary + PNG vision — no live bandarmologi or UMA feed. Watch 7% ARB lock risk.</i>"
+        if broker_active
+        else "<i>Unusual-activity proxy + PNG vision — no broker flow, bandarmologi, or live UMA data. Watch 7% ARB lock risk.</i>"
+    )
     blocks.append(
         "━━━━━━━━━━━━━━\n"
         "<b>GORENGAN RADAR (HIGH RISK)</b>\n"
-        "<i>Unusual-activity proxy + PNG vision — no broker flow, bandarmologi, or live UMA data. Watch 7% ARB lock risk.</i>"
+        f"{gor_note}"
     )
     if not gorengan:
         blocks.append("No active gorengan candidates passed today.")
@@ -1295,8 +1399,11 @@ def build_brief_blocks(
                 f"Stoch {stoch_k}/{stoch_d}  •  ATR {fmt_num(item.get('atr_pct'), 2)}%"
             ),
             f"• {esc(format_zones_line(item))}",
-            f"• News: {esc(news_str)}",
         ]
+        broker_line = format_broker_brief_line(item.get("broker_summary"))
+        if broker_line:
+            lines.append(f"• <b>Broker:</b> {esc(broker_line)}")
+        lines.append(f"• News: {esc(news_str)}")
         lines.extend(format_vision_lines(item.get("vision", {})))
         blocks.append("\n".join(lines))
 
@@ -1312,8 +1419,98 @@ def build_brief_blocks(
     return blocks
 
 
+def build_photo_caption(item: dict) -> str:
+    t = item["ticker"]
+    sups = item.get("nearest_supports") or []
+    ress = item.get("nearest_resistances") or []
+    s1_txt = fmt_rp(sups[0]["price"]) if sups else fmt_rp(item.get("support_20d"))
+    r1_txt = fmt_rp(ress[0]["price"]) if ress else fmt_rp(item.get("resistance_20d"))
+    stoch_str = f"{fmt_num(item.get('stoch_k'), 0)}/{fmt_num(item.get('stoch_d'), 0)}"
+
+    raw_headline = clip(item["news"][0], 85) if item.get("news") else "No ticker-specific headline"
+    raw_broker = format_broker_compact_badge(item.get("broker_summary"))
+    vis = item.get("vision", {}) or {}
+    raw_png_read = clip(vis.get("png_read", ""), 135) if vis.get("png_read") else ""
+    raw_pat = clip(vis.get("candle_pattern", ""), 40) if vis.get("candle_pattern") else ""
+
+    def _assemble(png_read_txt: str, headline_txt: str, broker_txt: str, pat_txt: str) -> str:
+        vis_line = ""
+        plan_line = ""
+        if vis:
+            v_lbl = VERDICT_LABELS.get(vis["verdict"], vis["verdict"])
+            pat = f" • {pat_txt}" if pat_txt else ""
+            vis_line = f"\n<b>PNG:</b> {esc(v_lbl)} ({vis['conviction']}/10){esc(pat)}"
+            if png_read_txt:
+                vis_line += f"\n<i>{esc(png_read_txt)}</i>"
+            if vis["verdict"] == "PASS":
+                plan_line = "\n<b>Plan:</b> No trade (PASS)"
+            elif vis.get("entry_price") and vis.get("stop_loss") and vis.get("tp1") and vis.get("tp2"):
+                plan_line = (
+                    f"\n<b>Buy:</b> {fmt_rp(vis['entry_price'])} | <b>CL:</b> {fmt_rp(vis['stop_loss'])} ({vis['risk_pct']:+.1f}%)"
+                    f"\n<b>TP1:</b> {fmt_rp(vis['tp1'])} ({vis['tp1_pct']:+.1f}%, {vis['rr1']:.2f}x) | "
+                    f"<b>TP2:</b> {fmt_rp(vis['tp2'])} ({vis['tp2_pct']:+.1f}%, {vis['rr2']:.2f}x)"
+                )
+
+        broker_line = f"\n<b>Broker:</b> {esc(broker_txt)}" if broker_txt else ""
+        news_line = f"\n<i>News: {esc(headline_txt)}</i>" if headline_txt else ""
+
+        if item["bias"] == "BULLISH":
+            return (
+                f"<b>BULLISH • {esc(t)}</b> (Score {item['score']:+d})\n"
+                f"Close: <b>{fmt_rp(item['close'])}</b> ({item['change_pct']:+.2f}%) | Val: Rp {fmt_num(item['val_b'], 2)}B\n"
+                f"RSI: {fmt_num(item['rsi14'], 1)} | Stoch: {stoch_str} | ADX: {fmt_num(item.get('adx'), 1)} | RelVol: {fmt_num(item['rel_vol_10d'], 2)}x\n"
+                f"S1: {s1_txt} | R1: {r1_txt} | ATR: {fmt_num(item.get('atr_pct'), 2)}%"
+                f"{broker_line}{vis_line}{plan_line}{news_line}"
+            )
+
+        phase = PHASE_LABELS.get(item.get("gorengan_phase", ""), item.get("gorengan_phase", ""))
+        return (
+            f"<b>GORENGAN • {esc(t)}</b> [{esc(phase)}]\n"
+            f"Close: <b>{fmt_rp(item['close'])}</b> ({item['change_pct']:+.2f}% | 1W {item['perf_w_pct']:+.1f}%)\n"
+            f"MCap: Rp {fmt_num(item.get('mcap_b'), 0)}B | Val: Rp {fmt_num(item['val_b'], 2)}B | RelVol: {fmt_num(item['rel_vol_10d'], 2)}x\n"
+            f"RSI: {fmt_num(item['rsi14'], 1)} | Stoch: {stoch_str} | S1: {s1_txt} | R1: {r1_txt}"
+            f"{broker_line}{vis_line}{plan_line}{news_line}"
+        )
+
+    caption = _assemble(raw_png_read, raw_headline, raw_broker, raw_pat)
+    if len(caption) <= 1024:
+        return caption
+
+    # Shrink variable plain-text fields before HTML escaping to keep tags intact.
+    png_read_cur, headline_cur, broker_cur, pat_cur = raw_png_read, raw_headline, raw_broker, raw_pat
+    for target in ("png_read", "headline", "broker", "pat"):
+        while len(caption) > 1024:
+            if target == "png_read" and png_read_cur:
+                next_len = len(png_read_cur) - 25
+                png_read_cur = clip(png_read_cur, next_len) if next_len >= 12 else ""
+            elif target == "headline" and headline_cur:
+                next_len = len(headline_cur) - 20
+                headline_cur = clip(headline_cur, next_len) if next_len >= 12 else ""
+            elif target == "broker" and broker_cur:
+                next_len = len(broker_cur) - 20
+                broker_cur = clip(broker_cur, next_len) if next_len >= 12 else ""
+            elif target == "pat" and pat_cur:
+                pat_cur = ""
+            else:
+                break
+            caption = _assemble(png_read_cur, headline_cur, broker_cur, pat_cur)
+        if len(caption) <= 1024:
+            return caption
+
+    return caption
+
+
+def _get_telegram_creds() -> tuple[str, str]:
+    token = TELEGRAM_TOKEN or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = TELEGRAM_CHAT_ID or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
+    return token, chat_id
+
+
 def tg_send_blocks(blocks: list[str]) -> None:
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    token, chat_id = _get_telegram_creds()
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     chunks = []
     current = ""
     for block in blocks:
@@ -1333,7 +1530,7 @@ def tg_send_blocks(blocks: list[str]) -> None:
         resp = requests.post(
             url,
             data={
-                "chat_id": TELEGRAM_CHAT_ID,
+                "chat_id": chat_id,
                 "text": chunk,
                 "parse_mode": "HTML",
                 "disable_web_page_preview": "true",
@@ -1345,12 +1542,13 @@ def tg_send_blocks(blocks: list[str]) -> None:
 
 
 def tg_send_photo(photo_path: str, caption_html: str) -> None:
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+    token, chat_id = _get_telegram_creds()
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
     with open(photo_path, "rb") as img:
         resp = requests.post(
             url,
             data={
-                "chat_id": TELEGRAM_CHAT_ID,
+                "chat_id": chat_id,
                 "caption": caption_html,
                 "parse_mode": "HTML",
             },
@@ -1361,22 +1559,73 @@ def tg_send_photo(photo_path: str, caption_html: str) -> None:
             raise RuntimeError(f"Telegram sendPhoto HTTP {resp.status_code}: {resp.text[:300]}")
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="StockBrief IDX morning scanner & paper tracker")
+    parser.add_argument("--dry-run", action="store_true", help="Print brief blocks instead of sending to Telegram")
+    parser.add_argument("--evaluate-only", action="store_true", help="Only evaluate open/pending paper trades and report")
+    parser.add_argument("--no-save-trades", action="store_true", help="Do not persist changes to the paper-trade ledger")
+    parser.add_argument("--no-broker-feed", action="store_true", help="Disable broker-summary feed for this run")
+    parser.add_argument(
+        "--ledger",
+        default=os.environ.get("PAPER_TRADES_PATH", DEFAULT_LEDGER_PATH),
+        help="Path to paper-trade ledger JSON file",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     print("=== StockBrief starting ===", flush=True)
     now_wib = datetime.now(WIB)
     if (
         SKIP_BEI_HOLIDAYS_ON_CRON
         and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
         and now_wib.strftime("%Y-%m-%d") in BEI_HOLIDAYS_2027
+        and not args.evaluate_only
     ):
         print(f"Skipping scheduled run: {now_wib.date()} is an official BEI holiday.", flush=True)
+        return
+
+    ledger = load_ledger(args.ledger)
+    tracker_events = evaluate_open_trades(ledger)
+    print(
+        f"Paper tracker: evaluated={tracker_events['evaluated_count']} "
+        f"filled={len(tracker_events['newly_filled'])} tp1={len(tracker_events['newly_tp1'])} "
+        f"closed={len(tracker_events['newly_closed'])}",
+        flush=True,
+    )
+
+    if args.evaluate_only:
+        tracker_stats = compute_tracker_stats(ledger)
+        print(format_tracker_cli_report(tracker_stats, ledger), flush=True)
+        if not args.no_save_trades:
+            save_ledger(ledger, args.ledger)
+        if not args.dry_run:
+            has_token = bool(TELEGRAM_TOKEN or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip())
+            has_chat = bool(TELEGRAM_CHAT_ID or os.environ.get("TELEGRAM_CHAT_ID", "").strip())
+            if has_token and has_chat:
+                today_wib = now_wib.strftime("%d %b %Y, %H:%M WIB")
+                tg_send_blocks([
+                    f"<b>IDX PAPER-TRADE CHECK</b>\n<i>{esc(today_wib)}</i>",
+                    format_tracker_telegram_block(tracker_stats, tracker_events),
+                ])
         return
 
     bullish, gorengan_all, _, breadth = scan_all_idx()
     print(f"Breadth: {breadth}", flush=True)
 
     if not bullish and not gorengan_all:
-        tg_send_blocks(["<b>IDX Morning Brief</b>\nNo IDX setups passed today's filters."])
+        if not args.no_save_trades:
+            save_ledger(ledger, args.ledger)
+        tracker_stats = compute_tracker_stats(ledger)
+        empty_blocks = [
+            "<b>IDX Morning Brief</b>\nNo IDX setups passed today's filters.",
+            format_tracker_telegram_block(tracker_stats, tracker_events),
+        ]
+        if args.dry_run:
+            print("\n\n".join(empty_blocks))
+        else:
+            tg_send_blocks(empty_blocks)
         return
 
     bullish_tickers = {b["ticker"] for b in bullish}
@@ -1405,6 +1654,27 @@ def main() -> None:
         )[:3]
     ]
 
+    chart_targets = bullish + gorengan_active
+    if args.no_broker_feed:
+        broker_summaries, broker_meta = {}, {
+            "provider": "none",
+            "fetched_count": 0,
+            "requested_count": 0,
+            "errors": [],
+        }
+    else:
+        print("Fetching EOD broker summaries...", flush=True)
+        broker_summaries, broker_meta = fetch_broker_summaries(
+            [c["code"] for c in chart_targets],
+            now_wib=now_wib,
+        )
+        print(
+            f"Broker feed: provider={broker_meta['provider']} "
+            f"fetched={broker_meta['fetched_count']}/{broker_meta['requested_count']} "
+            f"range={broker_meta.get('from_date')}..{broker_meta.get('to_date')}",
+            flush=True,
+        )
+
     print("Fetching IDX news headlines...", flush=True)
     market_news = fetch_google_news_id(
         'IHSG OR "Bursa Efek Indonesia" OR "BEI" when:2d',
@@ -1412,13 +1682,18 @@ def main() -> None:
     )
 
     today_wib = now_wib.strftime("%d %b %Y, %H:%M WIB")
-    chart_targets = bullish + gorengan_active
     enriched_bullish = []
     enriched_gorengan = []
     chart_paths = {}
 
     for idx, item in enumerate(chart_targets):
         enriched, df = prepare_chart_data(item)
+        bs = broker_summaries.get(enriched["code"])
+        if bs:
+            bs_copy = dict(bs)
+            update_broker_close_delta(bs_copy, enriched.get("chart_close") or enriched["close"])
+            enriched["broker_summary"] = bs_copy
+
         raw_news = fetch_google_news_id(
             f'"{item["code"]}" (saham OR emiten OR BEI OR IHSG) when:7d',
             limit=5,
@@ -1452,6 +1727,19 @@ def main() -> None:
             enriched_gorengan.append(enriched)
         time.sleep(0.5)
 
+    engine_name = "gemini" if USE_GEMINI else ("groq" if GROQ_API_KEY else "none")
+    added_calls = record_signals(
+        ledger,
+        enriched_bullish + enriched_gorengan,
+        signal_date=now_wib.strftime("%Y-%m-%d"),
+        created_at=now_wib.isoformat(timespec="seconds"),
+        engine=engine_name,
+    )
+    print(f"Paper tracker: recorded {len(added_calls)} new call(s).", flush=True)
+    if not args.no_save_trades:
+        save_ledger(ledger, args.ledger)
+    tracker_stats = compute_tracker_stats(ledger)
+
     market_note = generate_market_note(breadth, market_news, today_wib)
     blocks = build_brief_blocks(
         today_wib,
@@ -1462,7 +1750,14 @@ def main() -> None:
         gorengan_more,
         gorengan_dumps,
         market_note,
+        broker_meta=broker_meta,
+        tracker_stats=tracker_stats,
+        tracker_events=tracker_events,
     )
+    if args.dry_run:
+        print("\n\n".join(blocks))
+        return
+
     print("Sending Telegram briefing...", flush=True)
     tg_send_blocks(blocks)
 
@@ -1470,52 +1765,7 @@ def main() -> None:
         t = item["ticker"]
         if t not in chart_paths:
             continue
-        sups = item.get("nearest_supports") or []
-        ress = item.get("nearest_resistances") or []
-        s1_txt = fmt_rp(sups[0]["price"]) if sups else fmt_rp(item.get("support_20d"))
-        r1_txt = fmt_rp(ress[0]["price"]) if ress else fmt_rp(item.get("resistance_20d"))
-        stoch_str = f"{fmt_num(item.get('stoch_k'), 0)}/{fmt_num(item.get('stoch_d'), 0)}"
-        headline_line = (
-            clip(item["news"][0], 85) if item.get("news") else "No ticker-specific headline"
-        )
-        vis = item.get("vision", {})
-        vis_line = ""
-        plan_line = ""
-        if vis:
-            v_lbl = VERDICT_LABELS.get(vis["verdict"], vis["verdict"])
-            pat = f" • {clip(vis['candle_pattern'], 40)}" if vis.get("candle_pattern") else ""
-            vis_line = f"\n<b>PNG:</b> {esc(v_lbl)} ({vis['conviction']}/10){esc(pat)}"
-            if vis.get("png_read"):
-                vis_line += f"\n<i>{esc(clip(vis['png_read'], 135))}</i>"
-            if vis["verdict"] == "PASS":
-                plan_line = "\n<b>Plan:</b> No trade (PASS)"
-            elif vis.get("entry_price") and vis.get("stop_loss") and vis.get("tp1") and vis.get("tp2"):
-                plan_line = (
-                    f"\n<b>Buy:</b> {fmt_rp(vis['entry_price'])} | <b>CL:</b> {fmt_rp(vis['stop_loss'])} ({vis['risk_pct']:+.1f}%)"
-                    f"\n<b>TP1:</b> {fmt_rp(vis['tp1'])} ({vis['tp1_pct']:+.1f}%, {vis['rr1']:.2f}x) | "
-                    f"<b>TP2:</b> {fmt_rp(vis['tp2'])} ({vis['tp2_pct']:+.1f}%, {vis['rr2']:.2f}x)"
-                )
-
-        if item["bias"] == "BULLISH":
-            caption = (
-                f"<b>BULLISH • {esc(t)}</b> (Score {item['score']:+d})\n"
-                f"Close: <b>{fmt_rp(item['close'])}</b> ({item['change_pct']:+.2f}%) | Val: Rp {fmt_num(item['val_b'], 2)}B\n"
-                f"RSI: {fmt_num(item['rsi14'], 1)} | Stoch: {stoch_str} | ADX: {fmt_num(item.get('adx'), 1)} | RelVol: {fmt_num(item['rel_vol_10d'], 2)}x\n"
-                f"S1: {s1_txt} | R1: {r1_txt} | ATR: {fmt_num(item.get('atr_pct'), 2)}%"
-                f"{vis_line}{plan_line}\n"
-                f"<i>News: {esc(headline_line)}</i>"
-            )
-        else:
-            phase = PHASE_LABELS.get(item.get("gorengan_phase", ""), item.get("gorengan_phase", ""))
-            caption = (
-                f"<b>GORENGAN • {esc(t)}</b> [{esc(phase)}]\n"
-                f"Close: <b>{fmt_rp(item['close'])}</b> ({item['change_pct']:+.2f}% | 1W {item['perf_w_pct']:+.1f}%)\n"
-                f"MCap: Rp {fmt_num(item.get('mcap_b'), 0)}B | Val: Rp {fmt_num(item['val_b'], 2)}B | RelVol: {fmt_num(item['rel_vol_10d'], 2)}x\n"
-                f"RSI: {fmt_num(item['rsi14'], 1)} | Stoch: {stoch_str} | S1: {s1_txt} | R1: {r1_txt}"
-                f"{vis_line}{plan_line}\n"
-                f"<i>News: {esc(headline_line)}</i>"
-            )
-        tg_send_photo(chart_paths[t], caption)
+        tg_send_photo(chart_paths[t], build_photo_caption(item))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,5 @@
 yfinance
 pandas
 mplfinance
-google-genai>=2.3.0
 requests
 six>=1.16.0

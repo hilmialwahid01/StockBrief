@@ -135,8 +135,8 @@ class TestWatchlistQuotesAndAlerts(unittest.TestCase):
         resp.status_code = 200
         resp.json.return_value = {
             "data": [
-                _tv_row("IDX:COMPOSITE", ["COMPOSITE", 5151.49, 5120, 5160, 5110, 0.60, 0, None, None, None, None, None, None, None, None]),
-                _tv_row("IDX:BBCA", ["BBCA", 6050, 5975, 6050, 5975, 1.25, 100_000_000, 1.24, 6025, 5895, 5817, 57.9, 86.3, 77.8, 152.2]),
+                _tv_row("IDX:COMPOSITE", ["COMPOSITE", 5151.49, 5120, 5160, 5110, 0.60, 0, None, None, None, None, None, None, None, None, 1798596000]),
+                _tv_row("IDX:BBCA", ["BBCA", 6050, 5975, 6050, 5975, 1.25, 100_000_000, 1.24, 6025, 5895, 5817, 57.9, 86.3, 77.8, 152.2, 1798596000]),
             ]
         }
         fake_session.post.return_value = resp
@@ -148,9 +148,10 @@ class TestWatchlistQuotesAndAlerts(unittest.TestCase):
             session=fake_session,
         )
         fake_session.post.assert_called_once()
-        self.assertEqual(ihsg, {"close": 5151.49, "change_pct": 0.6})
+        self.assertEqual(ihsg, {"close": 5151.49, "change_pct": 0.6, "bar_date": "2026-12-30"})
         self.assertEqual(quotes["BBCA"]["quote_source"], "tradingview")
         self.assertEqual(quotes["BBCA"]["vwap"], 6025.0)
+        self.assertEqual(quotes["BBCA"]["bar_date"], "2026-12-30")
         self.assertEqual(quotes["BBRI"]["quote_source"], "yfinance")
         fallback_mock.assert_called_once_with("BBRI")
 
@@ -204,8 +205,16 @@ class TestWatchlistQuotesAndAlerts(unittest.TestCase):
     def test_evaluate_watch_alerts_and_missing_quote(self):
         it_w = wm.normalize_watchlist_item({"code": "BBRI", "role": "WATCH", "entry_price": 3000, "stop_loss": 2850, "tp1": 3300})
 
-        ev_brk = wm.evaluate_watchlist_item(it_w, _quote("BBRI", close=2900, high=2950, low=2840, chg=-3.0))
+        # Current price <= CL -> CRITICAL SETUP BROKEN
+        ev_brk = wm.evaluate_watchlist_item(it_w, _quote("BBRI", close=2840, high=2950, low=2820, chg=-3.0))
+        self.assertEqual(ev_brk["highest_severity"], "CRITICAL")
         self.assertIn("SETUP BROKEN", [a[1] for a in ev_brk["alerts"]])
+
+        # Intraday dip below CL followed by recovery above Entry -> WATCH CL TESTED (not SETUP BROKEN)
+        ev_tested = wm.evaluate_watchlist_item(it_w, _quote("BBRI", close=3040, high=3060, low=2840, chg=0.5))
+        self.assertEqual(ev_tested["highest_severity"], "WATCH")
+        self.assertIn("CL TESTED", [a[1] for a in ev_tested["alerts"]])
+        self.assertNotIn("SETUP BROKEN", [a[1] for a in ev_tested["alerts"]])
 
         ev_buy = wm.evaluate_watchlist_item(it_w, _quote("BBRI", close=2980, high=3050, low=2970, chg=-1.0))
         self.assertIn("IN BUY ZONE", [a[1] for a in ev_buy["alerts"]])
@@ -223,6 +232,49 @@ class TestWatchlistQuotesAndAlerts(unittest.TestCase):
         ev_miss = wm.evaluate_watchlist_item(it_w, None)
         self.assertTrue(ev_miss["missing_quote"])
         self.assertEqual(ev_miss["highest_severity"], "NONE")
+
+    def test_stale_signal_bar_suppresses_false_alerts(self):
+        jsmr = wm.normalize_watchlist_item(
+            {
+                "code": "JSMR",
+                "role": "WATCH",
+                "entry_price": 2820,
+                "stop_loss": 2780,
+                "tp1": 2990,
+                "tp2": 3140,
+                "reference_bar_date": "2026-12-30",
+            },
+            source="paper_trade",
+        )
+        stale_q = _quote("JSMR", close=2850, high=2860, low=2710, chg=4.01, vwap=2808)
+        stale_q["bar_date"] = "2026-12-30"
+
+        ev_stale = wm.evaluate_watchlist_item(jsmr, stale_q, session_kind="midday", current_date="2027-01-02")
+        self.assertTrue(ev_stale["awaiting_new_session"])
+        self.assertTrue(ev_stale["stale_bar"])
+        self.assertEqual(ev_stale["alerts"], [])
+        self.assertFalse(ev_stale["has_actionable_alert"])
+
+        blocks = wm.build_watchlist_blocks(
+            [ev_stale],
+            now_wib=datetime(2027, 1, 2, 7, 3, tzinfo=wm.WIB),
+            session_kind="midday",
+            ihsg={"close": 5151.49, "change_pct": 0.60, "bar_date": "2026-12-30"},
+        )
+        joined = "\n\n".join(blocks)
+        self.assertIn("Data: 2026-12-30 (market closed)", joined)
+        self.assertIn("Awaiting next session (last bar 2026-12-30)", joined)
+        self.assertNotIn("SETUP BROKEN", joined)
+        self.assertNotIn("PRIORITY ALERTS", joined)
+
+        # Once a genuinely new session bar arrives, alerts fire normally
+        fresh_q = _quote("JSMR", close=2850, high=2860, low=2710, chg=0.0, vwap=2808)
+        fresh_q["bar_date"] = "2027-01-04"
+        ev_fresh = wm.evaluate_watchlist_item(jsmr, fresh_q, session_kind="midday", current_date="2027-01-04")
+        self.assertFalse(ev_fresh["awaiting_new_session"])
+        self.assertFalse(ev_fresh["stale_bar"])
+        self.assertIn("CL TESTED", [a[1] for a in ev_fresh["alerts"]])
+        self.assertTrue(ev_fresh["has_actionable_alert"])
 
     def test_build_watchlist_blocks_escapes_html(self):
         it_h = wm.normalize_watchlist_item({"code": "BBCA", "role": "HOLD", "avg_price": 6000, "stop_loss": 5800, "tp1": 6400, "notes": "Cut if <S1> & red"})

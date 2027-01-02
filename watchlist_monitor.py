@@ -20,7 +20,7 @@ TV_SCAN_URL = "https://scanner.tradingview.com/indonesia/scan"
 TV_WATCHLIST_COLUMNS = [
     "name", "close", "open", "high", "low", "change", "volume",
     "relative_volume_10d_calc", "VWAP", "EMA20", "EMA50",
-    "RSI", "Stoch.K", "Stoch.D", "ATR",
+    "RSI", "Stoch.K", "Stoch.D", "ATR", "time",
 ]
 DEFAULT_NEAR_THRESHOLD_PCT = 2.0
 SKIP_BEI_HOLIDAYS_ON_CRON = True
@@ -128,6 +128,7 @@ def normalize_watchlist_item(raw: dict[str, Any], *, source: str = "manual") -> 
 
     notes = str(raw.get("notes") or "").strip()
     item_source = str(raw.get("source") or source).strip()
+    ref_bar_date = str(raw.get("reference_bar_date") or "").strip() or None
 
     return {
         "code": code,
@@ -141,6 +142,7 @@ def normalize_watchlist_item(raw: dict[str, Any], *, source: str = "manual") -> 
         "lots": lots,
         "notes": notes,
         "source": item_source,
+        "reference_bar_date": ref_bar_date,
     }
 
 
@@ -294,6 +296,7 @@ def resolve_watchlist_items(
                     "tp1": trade.get("tp1"),
                     "tp2": trade.get("tp2"),
                     "notes": " · ".join(note_bits),
+                    "reference_bar_date": trade.get("reference_bar_date") or None,
                 },
                 source="paper_trade",
             )
@@ -316,6 +319,16 @@ def _safe_num(val: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return None if f != f else f
+
+
+def _tv_time_to_wib_date(ts_val: Any) -> str | None:
+    num = _safe_num(ts_val)
+    if num is None or num <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(num, tz=WIB).date().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def fetch_tv_quotes(
@@ -361,12 +374,14 @@ def fetch_tv_quotes(
         code = normalize_code(vals.get("name") or raw_sym)
         close = _safe_num(vals.get("close"))
         change_pct = _safe_num(vals.get("change"))
+        bar_date = _tv_time_to_wib_date(vals.get("time"))
 
         if raw_sym.upper() == "IDX:COMPOSITE" or code == "COMPOSITE":
             if close is not None:
                 ihsg = {
                     "close": round(close, 2),
                     "change_pct": round(change_pct, 2) if change_pct is not None else 0.0,
+                    "bar_date": bar_date,
                 }
             continue
 
@@ -399,6 +414,7 @@ def fetch_tv_quotes(
             "stoch_k": round(_safe_num(vals.get("Stoch.K")), 1) if _safe_num(vals.get("Stoch.K")) is not None else None,
             "stoch_d": round(_safe_num(vals.get("Stoch.D")), 1) if _safe_num(vals.get("Stoch.D")) is not None else None,
             "atr_pct": atr_pct,
+            "bar_date": bar_date,
             "quote_source": "tradingview",
         }
 
@@ -428,6 +444,7 @@ def fetch_yf_quote(code: str) -> dict[str, Any] | None:
             return None
 
         last = df.iloc[-1]
+        bar_date = str(df.index[-1].date()) if hasattr(df.index[-1], "date") else str(df.index[-1])[:10]
         close = float(last["Close"])
         open_p = float(last["Open"])
         high_p = float(last["High"])
@@ -457,6 +474,7 @@ def fetch_yf_quote(code: str) -> dict[str, Any] | None:
             "stoch_k": None,
             "stoch_d": None,
             "atr_pct": None,
+            "bar_date": bar_date,
             "quote_source": "yfinance",
         }
     except Exception as exc:
@@ -508,12 +526,16 @@ def evaluate_watchlist_item(
     *,
     session_kind: str = "midday",
     near_threshold_pct: float = DEFAULT_NEAR_THRESHOLD_PCT,
+    current_date: str | None = None,
 ) -> dict[str, Any]:
     if not quote or quote.get("close") is None:
         return {
             "item": item,
             "quote": quote,
             "missing_quote": True,
+            "bar_date": None,
+            "awaiting_new_session": False,
+            "stale_bar": False,
             "alerts": [],
             "highest_severity": "NONE",
             "has_actionable_alert": False,
@@ -526,6 +548,11 @@ def evaluate_watchlist_item(
     change_pct = float(quote.get("change_pct") or 0.0)
     vwap = quote.get("vwap")
     ema20 = quote.get("ema20")
+    bar_date = quote.get("bar_date")
+    ref_date = item.get("reference_bar_date")
+    awaiting_new_session = bool(ref_date and bar_date and bar_date <= ref_date)
+    stale_bar = bool(current_date and bar_date and bar_date < current_date)
+    allow_intraday_wick = not stale_bar
 
     vwap_delta_pct = round((price - float(vwap)) / float(vwap) * 100.0, 2) if vwap and float(vwap) > 0 else None
     ema20_delta_pct = round((price - float(ema20)) / float(ema20) * 100.0, 2) if ema20 and float(ema20) > 0 else None
@@ -536,11 +563,6 @@ def evaluate_watchlist_item(
     )
 
     alerts: list[tuple[str, str, str]] = []
-    if change_pct <= -6.5:
-        alerts.append(("CRITICAL", "ARB RISK", f"Down {change_pct:+.1f}% — watch ARB lock"))
-    elif change_pct >= 18.0:
-        alerts.append(("INFO", "ARA WATCH", f"Up {change_pct:+.1f}% — near ARA"))
-
     role = item.get("role", "WATCH")
     avg_price = item.get("avg_price")
     entry_price = item.get("entry_price")
@@ -563,59 +585,73 @@ def evaluate_watchlist_item(
             pnl_pct = round((price - ap) / ap * 100.0, 2)
             if lots and int(lots) > 0:
                 pnl_rp = int(round((price - ap) * int(lots) * 100))
-
         if sl and float(sl) > 0:
-            sl_f = float(sl)
-            sl_buffer_pct = round((price - sl_f) / sl_f * 100.0, 2)
-            if price <= sl_f:
-                alerts.append(("CRITICAL", "CL BREACHED", f"Price {_fmt_rp(price)} <= CL {_fmt_rp(sl_f)}"))
-            elif day_low <= sl_f:
-                alerts.append(("ACTION", "CL TESTED", f"Low {_fmt_rp(day_low)} touched CL {_fmt_rp(sl_f)}"))
-            elif 0 < sl_buffer_pct <= near_threshold_pct:
-                alerts.append(("WATCH", "NEAR CL", f"{sl_buffer_pct:.1f}% above CL"))
-
+            sl_buffer_pct = round((price - float(sl)) / float(sl) * 100.0, 2)
         if tp1 and float(tp1) > 0 and price > 0:
             to_tp1_pct = round((float(tp1) - price) / price * 100.0, 2)
         if tp2 and float(tp2) > 0 and price > 0:
             to_tp2_pct = round((float(tp2) - price) / price * 100.0, 2)
-
-        if tp2 and float(tp2) > 0 and (price >= float(tp2) or day_high >= float(tp2)):
-            alerts.append(("ACTION", "TP2 HIT", f"Hit TP2 {_fmt_rp(tp2)} — lock/trail profit"))
-        elif tp1 and float(tp1) > 0 and (price >= float(tp1) or day_high >= float(tp1)):
-            alerts.append(("ACTION", "TP1 HIT", f"Hit TP1 {_fmt_rp(tp1)} — partial TP / move CL to BEP"))
-        elif tp1 and to_tp1_pct is not None and 0 < to_tp1_pct <= near_threshold_pct:
-            alerts.append(("WATCH", "NEAR TP1", f"{to_tp1_pct:.1f}% to TP1"))
-
-        if session_kind == "preclose" and vwap is not None and intraday_pos_pct is not None:
-            if price < float(vwap) and intraday_pos_pct <= 25.0 and change_pct <= -1.5:
-                close_note = "weak_close"
-            elif price >= float(vwap) and intraday_pos_pct >= 75.0 and change_pct > 0.0:
-                close_note = "strong_close"
-
-    else:  # WATCH
+    else:
         if entry_price and float(entry_price) > 0:
             ep = float(entry_price)
             vs_entry_pct = round((price - ep) / ep * 100.0, 2)
 
-        if sl and float(sl) > 0 and (price <= float(sl) or day_low <= float(sl)):
-            alerts.append(("CRITICAL", "SETUP BROKEN", f"Touched/below CL {_fmt_rp(sl)} — skip entry"))
-        elif entry_price and float(entry_price) > 0 and price <= float(entry_price):
-            alerts.append(("ACTION", "IN BUY ZONE", f"Price {_fmt_rp(price)} <= Entry {_fmt_rp(entry_price)}"))
-        elif entry_price and float(entry_price) > 0 and day_low <= float(entry_price) < price:
-            alerts.append(("ACTION", "TOUCHED ENTRY", f"Low {_fmt_rp(day_low)} dipped to Entry {_fmt_rp(entry_price)}"))
-        elif entry_price and vs_entry_pct is not None and 0 < vs_entry_pct <= near_threshold_pct:
-            alerts.append(("WATCH", "NEAR ENTRY", f"{vs_entry_pct:.1f}% above Entry"))
-        elif (tp1 and float(tp1) > 0 and price >= float(tp1)) or (vs_entry_pct is not None and vs_entry_pct >= 5.0):
-            if vs_entry_pct is not None:
-                alerts.append(("INFO", "EXTENDED", f"{vs_entry_pct:+.1f}% above Entry — avoid chasing"))
-            else:
-                alerts.append(("INFO", "EXTENDED", f"At/above TP1 {_fmt_rp(tp1)} — avoid chasing"))
+    if not awaiting_new_session:
+        if change_pct <= -6.5:
+            alerts.append(("CRITICAL", "ARB RISK", f"Down {change_pct:+.1f}% — watch ARB lock"))
+        elif change_pct >= 18.0:
+            alerts.append(("INFO", "ARA WATCH", f"Up {change_pct:+.1f}% — near ARA"))
+
+        if role == "HOLD":
+            if sl and float(sl) > 0:
+                sl_f = float(sl)
+                if price <= sl_f:
+                    alerts.append(("CRITICAL", "CL BREACHED", f"Price {_fmt_rp(price)} <= CL {_fmt_rp(sl_f)}"))
+                elif allow_intraday_wick and day_low <= sl_f:
+                    alerts.append(("ACTION", "CL TESTED", f"Low {_fmt_rp(day_low)} touched CL {_fmt_rp(sl_f)}"))
+                elif sl_buffer_pct is not None and 0 < sl_buffer_pct <= near_threshold_pct:
+                    alerts.append(("WATCH", "NEAR CL", f"{sl_buffer_pct:.1f}% above CL"))
+
+            if tp2 and float(tp2) > 0 and (price >= float(tp2) or (allow_intraday_wick and day_high >= float(tp2))):
+                alerts.append(("ACTION", "TP2 HIT", f"Hit TP2 {_fmt_rp(tp2)} — lock/trail profit"))
+            elif tp1 and float(tp1) > 0 and (price >= float(tp1) or (allow_intraday_wick and day_high >= float(tp1))):
+                alerts.append(("ACTION", "TP1 HIT", f"Hit TP1 {_fmt_rp(tp1)} — partial TP / move CL to BEP"))
+            elif tp1 and to_tp1_pct is not None and 0 < to_tp1_pct <= near_threshold_pct:
+                alerts.append(("WATCH", "NEAR TP1", f"{to_tp1_pct:.1f}% to TP1"))
+
+            if session_kind == "preclose" and not stale_bar and vwap is not None and intraday_pos_pct is not None:
+                if price < float(vwap) and intraday_pos_pct <= 25.0 and change_pct <= -1.5:
+                    close_note = "weak_close"
+                elif price >= float(vwap) and intraday_pos_pct >= 75.0 and change_pct > 0.0:
+                    close_note = "strong_close"
+        else:  # WATCH
+            if sl and float(sl) > 0 and price <= float(sl):
+                alerts.append(("CRITICAL", "SETUP BROKEN", f"Price {_fmt_rp(price)} <= CL {_fmt_rp(sl)} — skip entry"))
+            elif entry_price and float(entry_price) > 0 and price <= float(entry_price):
+                if allow_intraday_wick and sl and float(sl) > 0 and day_low <= float(sl):
+                    alerts.append(("ACTION", "IN BUY ZONE", f"Price {_fmt_rp(price)} <= Entry {_fmt_rp(entry_price)} (low {_fmt_rp(day_low)} pierced CL)"))
+                else:
+                    alerts.append(("ACTION", "IN BUY ZONE", f"Price {_fmt_rp(price)} <= Entry {_fmt_rp(entry_price)}"))
+            elif allow_intraday_wick and sl and float(sl) > 0 and day_low <= float(sl) < price:
+                alerts.append(("WATCH", "CL TESTED", f"Low {_fmt_rp(day_low)} dipped below CL {_fmt_rp(sl)}, recovered to {_fmt_rp(price)}"))
+            elif allow_intraday_wick and entry_price and float(entry_price) > 0 and day_low <= float(entry_price) < price:
+                alerts.append(("ACTION", "TOUCHED ENTRY", f"Low {_fmt_rp(day_low)} dipped to Entry {_fmt_rp(entry_price)}"))
+            elif entry_price and vs_entry_pct is not None and 0 < vs_entry_pct <= near_threshold_pct:
+                alerts.append(("WATCH", "NEAR ENTRY", f"{vs_entry_pct:.1f}% above Entry"))
+            elif (tp1 and float(tp1) > 0 and price >= float(tp1)) or (vs_entry_pct is not None and vs_entry_pct >= 5.0):
+                if vs_entry_pct is not None:
+                    alerts.append(("INFO", "EXTENDED", f"{vs_entry_pct:+.1f}% above Entry — avoid chasing"))
+                else:
+                    alerts.append(("INFO", "EXTENDED", f"At/above TP1 {_fmt_rp(tp1)} — avoid chasing"))
 
     highest = max((a[0] for a in alerts), key=lambda s: _SEVERITY_RANK.get(s, 0), default="NONE")
     return {
         "item": item,
         "quote": quote,
         "missing_quote": False,
+        "bar_date": bar_date,
+        "awaiting_new_session": awaiting_new_session,
+        "stale_bar": stale_bar,
         "price": price,
         "day_high": day_high,
         "day_low": day_low,
@@ -685,12 +721,15 @@ def _format_card(ev: dict[str, Any]) -> str:
     if lvl_bits:
         lines.append("• Levels: " + " | ".join(lvl_bits))
 
-    alerts = ev.get("alerts") or []
-    if alerts:
-        top_sev, top_tag, top_msg = sorted(alerts, key=lambda a: _SEVERITY_RANK.get(a[0], 0), reverse=True)[0]
-        lines.append(f"• <b>{top_tag}</b> ({top_sev}): {_esc(top_msg)}")
+    if ev.get("awaiting_new_session"):
+        lines.append(f"• Status: Awaiting next session (last bar {_esc(ev.get('bar_date') or 'n/a')})")
     else:
-        lines.append("• Status: On track (no trigger)")
+        alerts = ev.get("alerts") or []
+        if alerts:
+            top_sev, top_tag, top_msg = sorted(alerts, key=lambda a: _SEVERITY_RANK.get(a[0], 0), reverse=True)[0]
+            lines.append(f"• <b>{top_tag}</b> ({top_sev}): {_esc(top_msg)}")
+        else:
+            lines.append("• Status: On track (no trigger)")
 
     if ev.get("close_note") == "weak_close":
         lines.append("• <i>Pre-close: Weak close below VWAP near day low</i>")
@@ -718,9 +757,17 @@ def build_watchlist_blocks(
     alert_items = sorted([e for e in evals if e.get("has_actionable_alert")], key=_sort_key)
     missing = [e["item"]["code"] for e in evals if e.get("missing_quote")]
 
+    bar_dates = [str(e.get("bar_date")) for e in evals if e.get("bar_date")]
+    if ihsg and ihsg.get("bar_date"):
+        bar_dates.append(str(ihsg["bar_date"]))
+    latest_bar_date = max(bar_dates) if bar_dates else None
+    time_line = ts.strftime("%d %b %Y, %H:%M WIB")
+    if latest_bar_date and latest_bar_date < ts.strftime("%Y-%m-%d"):
+        time_line += f"  •  Data: {latest_bar_date} (market closed)"
+
     head_lines = [
         f"<b>IDX WATCHLIST MONITOR • {_esc(session_lbl)}</b>",
-        f"<i>{ts.strftime('%d %b %Y, %H:%M WIB')}</i>",
+        f"<i>{_esc(time_line)}</i>",
     ]
     summary_bits = []
     if ihsg and ihsg.get("close") is not None:
@@ -864,6 +911,7 @@ def run_monitor(
             quotes.get(it["code"]),
             session_kind=resolved_session,
             near_threshold_pct=near_pct,
+            current_date=ts.strftime("%Y-%m-%d"),
         )
         for it in items
     ]
